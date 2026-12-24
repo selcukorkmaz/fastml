@@ -557,7 +557,7 @@ CRAN release: 2026-08-28
   fixed penalty of 0.01 with a pure lasso mixture; its penalty is not
   selected from the data, and a user wanting selection should supply
   candidates through `tune_params` or call
-  [`glmnet::cv.glmnet()`](https://glmnet.stanford.edu/reference/cv.glmnet.html)
+  [`glmnet::cv.glmnet()`](https://rdrr.io/pkg/glmnet/man/cv.glmnet.html)
   directly.
 
 - **Probability metrics no longer return `NA` inside a metric set.**
