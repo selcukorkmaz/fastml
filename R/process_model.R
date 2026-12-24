@@ -15,8 +15,11 @@
 #'   `"first"` or `"second"`.
 #' @param class_threshold For binary classification, controls how class probabilities
 #'   are converted into hard class predictions. The default is `0.5` (standard threshold).
-#'   Numeric values in (0, 1) set a fixed threshold. Use `"auto"` to tune a threshold
-#'   on training data to maximize F1; use `"model"` to keep the model's default predictions.
+#'   Numeric values in (0, 1) set a fixed threshold. Use `"auto"` (or `"f1"`,
+#'   `"youden"`, `"balanced_accuracy"`, `"sens_spec"`) to tune a threshold, or
+#'   `"model"` to keep the model's default predictions. When `resolved_threshold`
+#'   is provided (for example from out-of-fold tuning), it takes precedence over
+#'   in-sample tuning via `class_threshold`.
 #' @param multiclass_auc For multiclass ROC AUC, the averaging method to use:
 #'   `"macro"` (default, tidymodels) or `"macro_weighted"`. Macro weights each
 #'   class equally, while macro_weighted weights by class prevalence and can
@@ -55,9 +58,13 @@
 #'   `eval_times_user` as the explicit evaluation grid and applies
 #'   yardstick-style Brier/IBS normalization; when `eval_times_user` is `NULL`,
 #'   time-dependent Brier metrics are omitted.
-#' @param precomputed_predictions Optional data frame or nested list of
-#'   previously generated predictions (per algorithm/engine) to reuse instead
-#'   of re-predicting; primarily used when combining results across engines.
+#' @param precomputed_predictions Reserved for internal API compatibility
+#'   (currently unused; predictions are computed directly from the fitted model).
+#' @param calibrator Optional \code{fastml_calibrator} fitted on out-of-fold
+#'   predictions to recalibrate binary class probabilities before evaluation.
+#' @param resolved_threshold Optional list specifying a pre-resolved binary
+#'   classification threshold (with elements \code{value}, \code{metric}, and
+#'   \code{source}), typically estimated on out-of-fold predictions.
 #'
 #' @return A list with two elements:
 #' \describe{
@@ -104,7 +111,9 @@ process_model <- function(model_obj,
                           metrics = NULL,
                           summaryFunction = NULL,
                           precomputed_predictions = NULL,
-                          multiclass_auc = "macro") {
+                          multiclass_auc = "macro",
+                          calibrator = NULL,
+                          resolved_threshold = NULL) {
   # If the model object is a tuning result, finalize the workflow
   if (inherits(model_obj, "tune_results")) {
     final_model <- finalize_tuned_model(
@@ -202,8 +211,12 @@ process_model <- function(model_obj,
 
     pred_prob <- NULL
     pred_prob_error <- NULL
+    is_liblinear_svm <- identical(engine, "LiblineaR") && isTRUE(tryCatch({
+      sp <- workflows::extract_spec_parsnip(final_model)
+      inherits(sp, "svm_linear")
+    }, error = function(e) grepl("svm_linear", model_id, fixed = TRUE)))
     if (!is.null(engine) &&
-        !is.na(engine) && engine != "LiblineaR") {
+        !is.na(engine) && !is_liblinear_svm) {
       pred_prob <- tryCatch(
         predict(final_model, new_data = test_data, type = "prob"),
         error = function(e) {
@@ -239,6 +252,9 @@ process_model <- function(model_obj,
       dplyr::mutate(estimate = pred_class)
 
     prob_available <- !is.null(pred_prob) && is.data.frame(pred_prob) && ncol(pred_prob) > 0
+    if (prob_available && !is.null(calibrator) && inherits(calibrator, "fastml_calibrator")) {
+      pred_prob <- fastml_apply_calibrator(calibrator, pred_prob)
+    }
     if (prob_available) {
       data_metrics <- dplyr::bind_cols(data_metrics, pred_prob)
     }
@@ -252,7 +268,7 @@ process_model <- function(model_obj,
     }
     prob_available <- prob_available && length(prob_cols) > 0
     has_probabilities <- !is.null(engine) &&
-      !is.na(engine) && engine != "LiblineaR" &&
+      !is.na(engine) && !is_liblinear_svm &&
       length(prob_cols) > 0
 
     compute_calibration_rows <- function(df) {
@@ -296,102 +312,11 @@ process_model <- function(model_obj,
     }
 
     resolve_class_threshold <- function(class_threshold, metric_name) {
-      if (is.null(class_threshold)) {
-        return(list(mode = "model", metric = NULL, value = NA_real_))
-      }
-      if (is.numeric(class_threshold)) {
-        if (length(class_threshold) != 1 || !is.finite(class_threshold)) {
-          return(list(mode = "model", metric = NULL, value = NA_real_))
-        }
-        return(list(
-          mode = "fixed",
-          metric = "fixed",
-          value = min(max(class_threshold, 0), 1)
-        ))
-      }
-      if (!is.character(class_threshold) || length(class_threshold) != 1 || !nzchar(class_threshold)) {
-        return(list(mode = "model", metric = NULL, value = NA_real_))
-      }
-      method <- tolower(class_threshold)
-      if (method %in% c("f1", "f1_score", "f1-score")) {
-        method <- "f_meas"
-      }
-      if (method %in% c("model", "none", "default")) {
-        return(list(mode = "model", metric = NULL, value = NA_real_))
-      }
-      if (method == "auto") {
-        threshold_metrics <- c("accuracy", "sens", "spec", "precision", "f_meas")
-        if (!is.null(metric_name) && metric_name %in% threshold_metrics) {
-          method <- metric_name
-        } else {
-          method <- "f_meas"
-        }
-      }
-      if (method %in% c("accuracy", "sens", "spec", "precision", "f_meas", "youden")) {
-        return(list(mode = "tuned", metric = method, value = NA_real_))
-      }
-      warning(
-        sprintf("Unsupported class_threshold '%s'; using model default predictions.", class_threshold),
-        call. = FALSE
-      )
-      list(mode = "model", metric = NULL, value = NA_real_)
+      fastml_resolve_class_threshold_spec(class_threshold, metric_name)
     }
 
     compute_optimal_threshold <- function(truth_vec, prob_vec, positive_class, method) {
-      if (is.null(positive_class)) {
-        return(NA_real_)
-      }
-      valid <- is.finite(prob_vec) & !is.na(truth_vec)
-      if (!any(valid)) {
-        return(NA_real_)
-      }
-      truth_vec <- as.character(truth_vec[valid])
-      prob_vec <- prob_vec[valid]
-      if (length(unique(truth_vec)) < 2) {
-        return(NA_real_)
-      }
-      pos <- truth_vec == positive_class
-      n_pos <- sum(pos)
-      n_neg <- length(pos) - n_pos
-      if (n_pos == 0 || n_neg == 0) {
-        return(NA_real_)
-      }
-      ord <- order(prob_vec, decreasing = TRUE)
-      prob_sorted <- prob_vec[ord]
-      pos_sorted <- pos[ord]
-      rle_probs <- rle(prob_sorted)
-      idx_end <- cumsum(rle_probs$lengths)
-      tp <- cumsum(pos_sorted)[idx_end]
-      fp <- cumsum(!pos_sorted)[idx_end]
-      fn <- n_pos - tp
-      tn <- n_neg - fp
-
-      accuracy <- (tp + tn) / (n_pos + n_neg)
-      sens <- ifelse((tp + fn) > 0, tp / (tp + fn), NA_real_)
-      spec <- ifelse((tn + fp) > 0, tn / (tn + fp), NA_real_)
-      precision <- ifelse((tp + fp) > 0, tp / (tp + fp), NA_real_)
-      f_meas <- ifelse((precision + sens) > 0, 2 * precision * sens / (precision + sens), NA_real_)
-      youden <- sens + spec - 1
-
-      metric_vals <- switch(
-        method,
-        accuracy = accuracy,
-        sens = sens,
-        spec = spec,
-        precision = precision,
-        f_meas = f_meas,
-        youden = youden,
-        accuracy
-      )
-      if (!any(is.finite(metric_vals))) {
-        return(NA_real_)
-      }
-      best_val <- max(metric_vals, na.rm = TRUE)
-      best_idx <- which(metric_vals == best_val)
-      if (length(best_idx) > 1) {
-        best_idx <- best_idx[which.min(abs(rle_probs$values[best_idx] - 0.5))]
-      }
-      rle_probs$values[best_idx]
+      fastml_compute_optimal_threshold(truth_vec, prob_vec, positive_class, method)
     }
 
     tune_class_threshold <- function(positive_class, method) {
@@ -408,6 +333,12 @@ process_model <- function(model_obj,
       )
       if (is.null(train_prob) || !is.data.frame(train_prob) || nrow(train_prob) == 0) {
         return(NA_real_)
+      }
+      if (!is.null(calibrator)) {
+        train_prob <- tryCatch(
+          fastml_apply_calibrator(calibrator, train_prob),
+          error = function(e) train_prob
+        )
       }
       prob_cols_train <- names(train_prob)
       prob_cols_train <- prob_cols_train[
@@ -486,6 +417,7 @@ process_model <- function(model_obj,
 
     threshold_used <- NA_real_
     threshold_metric <- NA_character_
+    threshold_source <- NA_character_
 
     if (num_classes == 2) {
       if (!event_class %in% c("first", "second")) {
@@ -518,13 +450,26 @@ process_model <- function(model_obj,
       }
 
       if (prob_available && !is.null(prob_col)) {
-        threshold_spec <- resolve_class_threshold(class_threshold, metric_name)
-        if (identical(threshold_spec$mode, "fixed")) {
-          threshold_used <- threshold_spec$value
-          threshold_metric <- threshold_spec$metric
-        } else if (identical(threshold_spec$mode, "tuned")) {
-          threshold_metric <- threshold_spec$metric
-          threshold_used <- tune_class_threshold(positive_class, threshold_spec$metric)
+        if (!is.null(resolved_threshold) && is.list(resolved_threshold) &&
+            !is.null(resolved_threshold$value) && is.finite(resolved_threshold$value)) {
+          threshold_used <- as.numeric(resolved_threshold$value)
+          threshold_metric <- resolved_threshold$metric %||% NA_character_
+          threshold_source <- resolved_threshold$source %||% "oof"
+        } else {
+          threshold_spec <- resolve_class_threshold(class_threshold, metric_name)
+          if (identical(threshold_spec$mode, "fixed")) {
+            threshold_used <- threshold_spec$value
+            threshold_metric <- threshold_spec$metric
+            threshold_source <- "fixed"
+          } else if (identical(threshold_spec$mode, "tuned")) {
+            threshold_metric <- threshold_spec$metric
+            threshold_used <- tune_class_threshold(positive_class, threshold_spec$metric)
+            threshold_source <- "in_sample"
+          } else if (!is.null(calibrator) && inherits(calibrator, "fastml_calibrator")) {
+            threshold_used <- 0.5
+            threshold_metric <- "fixed"
+            threshold_source <- "fixed"
+          }
         }
         if (is.finite(threshold_used) && !is.null(positive_class)) {
           negative_class <- setdiff(truth_levels, positive_class)[1]
@@ -712,8 +657,14 @@ process_model <- function(model_obj,
     if (is.finite(threshold_used)) {
       attr(perf, "class_threshold") <- threshold_used
       attr(perf, "class_threshold_metric") <- threshold_metric
+      attr(perf, "class_threshold_source") <- threshold_source
       attr(data_metrics, "class_threshold") <- threshold_used
       attr(data_metrics, "class_threshold_metric") <- threshold_metric
+      attr(data_metrics, "class_threshold_source") <- threshold_source
+    }
+    if (!is.null(calibrator) && inherits(calibrator, "fastml_calibrator")) {
+      attr(perf, "calibrated") <- calibrator$method
+      attr(data_metrics, "calibrated") <- calibrator$method
     }
   } else if (task == "survival") {
     survival_metric_convention <- fastml_normalize_survival_convention(survival_metric_convention)
@@ -927,32 +878,57 @@ process_model <- function(model_obj,
           pred_predictors <- data.frame()
         }
         if (inherits(final_model$fit, "coxph")) {
-          as.numeric(stats::predict(
-            final_model$fit,
-            newdata = pred_predictors,
-            type = "lp"
-          ))
+          tryCatch(
+            as.numeric(stats::predict(
+              final_model$fit,
+              newdata = pred_predictors,
+              type = "lp"
+            )),
+            error = function(e) {
+              # Retry row-wise on rows matching known factor/strata levels so a
+              # single unseen stratum does not wipe out the entire fold.
+              tt <- tryCatch(stats::delete.response(stats::terms(final_model$fit)), error = function(e2) NULL)
+              if (!is.null(tt) && is.data.frame(pred_predictors) && nrow(pred_predictors) > 0L) {
+                nd_clean <- pred_predictors
+                xlev <- final_model$fit$xlevels
+                if (is.list(xlev) && length(xlev) > 0L) {
+                  for (nm in names(xlev)) {
+                    col_nm <- sub("^strata\\((.*)\\)$", "\\1", nm)
+                    if (col_nm %in% names(nd_clean)) {
+                      nd_clean[[col_nm]] <- factor(as.character(nd_clean[[col_nm]]), levels = xlev[[nm]])
+                    }
+                  }
+                }
+                lp_try <- tryCatch(
+                  as.numeric(stats::predict(final_model$fit, newdata = nd_clean, type = "lp")),
+                  error = function(e2) NULL
+                )
+                if (!is.null(lp_try) && length(lp_try) == nrow(pred_predictors)) {
+                  if (anyNA(lp_try)) {
+                    warning(
+                      sprintf("Unseen factor/strata levels in '%s'; affected rows received NA risk scores.", model_id),
+                      call. = FALSE
+                    )
+                  }
+                  return(lp_try)
+                }
+              }
+              stop(e)
+            }
+          )
         } else if (inherits(final_model$fit, "survreg")) {
-          as.numeric(stats::predict(
+          # survreg linear predictor is on log-time scale (higher = longer survival);
+          # negate so higher risk always corresponds to worse survival.
+          as.numeric(-stats::predict(
             final_model$fit,
             newdata = pred_predictors,
             type = "lp"
           ))
         } else if (inherits(final_model$fit, "flexsurvreg")) {
-          tryCatch({
-            # Use the original (unprocessed) test data for flexsurvreg predictions
-            mm <- model.matrix(formula(final_model$fit), data = test_data)
-            coefs <- final_model$fit$res.t[, "est"]
-            common <- intersect(names(coefs), colnames(mm))
-            lp <- as.numeric(mm[, common, drop = FALSE] %*% coefs[common])
-            if ("(Intercept)" %in% names(coefs)) {
-              lp <- lp + coefs["(Intercept)"]
-            }
-            lp
-          }, error = function(e) {
-            warning("Failed to compute linear predictors for flexsurvreg: ", e$message)
-            rep(NA_real_, nrow(test_data))
-          })
+          # Derive flexsurvreg risk from preprocessed survival probabilities at t0
+          # (computed below via fastml_flexsurv_survival_matrix on newdata_survfit)
+          # so baked recipes and piecewise hazards are always respected consistently.
+          rep(NA_real_, nrow(test_data))
         } else if (inherits(final_model$fit, "glmnet")) {
           if (!requireNamespace("glmnet", quietly = TRUE)) {
             rep(NA_real_, nrow(test_data))
@@ -1084,69 +1060,20 @@ process_model <- function(model_obj,
             }
           }
         } else if (inherits(final_model$fit, "fastml_xgb_survival")) {
-
-          # --- FIX: Robust Matrix Preparation and Error Reporting ---
-          expected_features <- final_model$fit$feature_names
           current_predictors <- pred_predictors
-          if(is.null(current_predictors)) current_predictors <- data.frame()
-
-          # Ensure strictly numeric matrix with correct columns
-          # 1. Initialize matrix with NAs/0
-          n_rows_pred <- nrow(current_predictors)
-          if(n_rows_pred == 0 && nrow(test_data) > 0) {
-            # If predictors are empty but test_data exists (e.g. only outcome cols were dropped?)
-            # This assumes predictors should match test rows.
-            n_rows_pred <- nrow(test_data)
+          if (is.null(current_predictors)) {
+            current_predictors <- data.frame(matrix(nrow = nrow(test_data), ncol = 0L))
           }
-
-          mat_data <- matrix(0, nrow = n_rows_pred, ncol = length(expected_features))
-          colnames(mat_data) <- expected_features
-
-          # 2. Fill available columns
-          common_cols <- intersect(names(current_predictors), expected_features)
-          if(length(common_cols) > 0) {
-            # Convert valid columns to numeric safely
-            for(col in common_cols) {
-              val <- current_predictors[[col]]
-              # Factor handling: if bake() didn't handle it, ensure numeric
-              if(is.factor(val) || is.character(val)) {
-                val <- as.numeric(as.factor(val))
-              }
-              mat_data[, col] <- as.numeric(val)
-            }
-          }
-
-          # 3. Create DMatrix (add missing=NA to be safe, though 0 is filled above)
-          dtest <- tryCatch(
-            xgboost::xgb.DMatrix(data = mat_data, missing = NA),
-            error = function(e) {
-              warning("xgb.DMatrix creation failed: ", e$message)
-              NULL
-            }
-          )
-
-          lp_vals <- NULL
-          if (!is.null(dtest)) {
-            lp_vals <- tryCatch(
-              predict(final_model$fit$booster, dtest),
-              error = function(e) {
-                warning("XGBoost predict failed: ", e$message)
-                NULL
-              }
-            )
-          }
-
-          if (is.null(lp_vals)) {
+          lp_vals <- fastml_xgb_predict_lp(final_model$fit, current_predictors)
+          if (is.null(lp_vals) || length(lp_vals) != nrow(test_data)) {
             lp_vals <- rep(NA_real_, nrow(test_data))
           }
-
-          # Return risk (negative LP for AFT because higher time = lower risk)
+          # Return risk (negative log-time LP for AFT because higher time = lower risk)
           if (identical(final_model$fit$objective, "survival:aft")) {
             as.numeric(-lp_vals)
           } else {
             as.numeric(lp_vals)
           }
-          # --- END FIX ---
         } else if (inherits(final_model$fit, c("stpm2", "pstpm2"))) {
           if (!requireNamespace("rstpm2", quietly = TRUE)) {
             rep(NA_real_, nrow(test_data))
@@ -1157,26 +1084,24 @@ process_model <- function(model_obj,
             }
             time_var <- final_model$time_col
             if (!is.null(time_var)) {
-              if (!(time_var %in% names(rp_newdata)) &&
-                  time_var %in% names(test_data)) {
-                rp_newdata[[time_var]] <- test_data[[time_var]]
-              }
-              if (!(time_var %in% names(rp_newdata))) {
-                rp_newdata[[time_var]] <- rep(default_time_val, nrow(test_data))
-              } else {
-                rp_newdata[[time_var]][!is.finite(rp_newdata[[time_var]])] <- default_time_val
-              }
+              # Evaluate the Royston-Parmar linear predictor at a single fixed
+              # reference time drawn from training data so risk scores depend
+              # strictly on covariates and never leak observed test times.
+              ref_t <- if (is.finite(default_time_val) && default_time_val > 0) default_time_val else 1
+              rp_newdata[[time_var]] <- rep(ref_t, nrow(test_data))
             }
             if (!is.null(final_model$start_col) &&
                 !(final_model$start_col %in% names(rp_newdata)) &&
                 final_model$start_col %in% names(test_data)) {
               rp_newdata[[final_model$start_col]] <- test_data[[final_model$start_col]]
             }
-            as.numeric(predict(
-              final_model$fit,
-              newdata = rp_newdata,
-              type = "lp"
-            ))
+            withr::with_package("rstpm2", {
+              as.numeric(rstpm2::predict(
+                final_model$fit,
+                newdata = rp_newdata,
+                type = "link"
+              ))
+            })
           }
         } else {
           rep(NA_real_, nrow(test_data))
@@ -1197,7 +1122,20 @@ process_model <- function(model_obj,
               NULL
           )
         }
-        extract_pred(pred_vals)
+        risk_extracted <- extract_pred(pred_vals)
+        # parsnip/censored proportional_hazards and survival_reg default to
+        # increasing = TRUE on linear_pred (higher = longer survival / lower risk);
+        # negate so higher risk consistently implies worse survival.
+        parsnip_fit_chk <- tryCatch(
+          workflows::extract_fit_parsnip(final_model),
+          error = function(e) NULL
+        )
+        if (!is.null(parsnip_fit_chk) &&
+            (inherits(parsnip_fit_chk$spec, c("proportional_hazards", "survival_reg")) ||
+             inherits(parsnip_fit_chk$fit, c("coxph", "survreg", "coxnet")))) {
+          risk_extracted <- -as.numeric(risk_extracted)
+        }
+        risk_extracted
       }
     }, error = function(e) {
       # The original condition is reported rather than discarded: without it the
@@ -1450,18 +1388,7 @@ process_model <- function(model_obj,
             flexsurv_newdata,
             eval_times
           )
-
-          # If risk has not been computed yet, derive it from the survival probabilities
-          if (!any(is.finite(risk)) &&
-              !is.null(surv_prob_mat) &&
-              ncol(surv_prob_mat) > 0) {
-            mid_idx <- ceiling(ncol(surv_prob_mat) / 2)
-            if (mid_idx > 0 && mid_idx <= ncol(surv_prob_mat)) {
-              surv_mid <- surv_prob_mat[, mid_idx]
-              risk <- -log(pmax(surv_mid, .Machine$double.eps))
-            }
-          }
-        } else if (inherits(final_model$fit, "stpm2")) {
+        } else if (inherits(final_model$fit, c("stpm2", "pstpm2"))) {
           if (requireNamespace("rstpm2", quietly = TRUE) &&
               length(eval_times) > 0) {
             base_newdata <- newdata_survfit
@@ -1485,105 +1412,75 @@ process_model <- function(model_obj,
                 final_model$start_col %in% names(test_data)) {
               base_newdata[[final_model$start_col]] <- test_data[[final_model$start_col]]
             }
-            surv_prob_mat <- matrix(NA_real_,
-                                    nrow = n_obs,
-                                    ncol = length(eval_times))
-            for (j in seq_along(eval_times)) {
-              nd <- base_newdata
-              if (!is.null(time_var)) {
-                nd[[time_var]] <- eval_times[j]
+            surv_prob_mat <- withr::with_package("rstpm2", {
+              mat <- matrix(NA_real_, nrow = n_obs, ncol = length(eval_times))
+              for (j in seq_along(eval_times)) {
+                nd <- base_newdata
+                if (!is.null(time_var)) {
+                  nd[[time_var]] <- eval_times[j]
+                }
+                preds <- tryCatch({
+                  as.numeric(rstpm2::predict(
+                    final_model$fit,
+                    newdata = nd,
+                    type = "surv"
+                  ))
+                }, error = function(e)
+                  rep(NA_real_, n_obs))
+                if (length(preds) == n_obs) {
+                  mat[, j] <- preds
+                }
               }
-              preds <- tryCatch({
-                as.numeric(predict(
-                  final_model$fit,
-                  newdata = nd,
-                  type = "surv"
-                ))
-              }, error = function(e)
-                rep(NA_real_, n_obs))
-              if (length(preds) == n_obs) {
-                surv_prob_mat[, j] <- preds
+              mat
+            })
+            if (is.matrix(surv_prob_mat)) {
+              surv_prob_mat <- clamp01(surv_prob_mat)
+              if (ncol(surv_prob_mat) > 1L) {
+                ord_t <- order(eval_times)
+                inv_ord <- order(ord_t)
+                mat_ord <- surv_prob_mat[, ord_t, drop = FALSE]
+                for (r in seq_len(nrow(mat_ord))) {
+                  row_vals <- mat_ord[r, ]
+                  if (all(is.finite(row_vals))) {
+                    mat_ord[r, ] <- cummin(row_vals)
+                  }
+                }
+                surv_prob_mat <- mat_ord[, inv_ord, drop = FALSE]
               }
             }
           }
         } else if (inherits(final_model$fit, "fastml_xgb_survival")) {
-          # --- START: Corrected XGBoost AFT Block ---
           if (identical(final_model$fit$objective, "survival:cox")) {
             surv_prob_mat <- NULL
-
           } else if (identical(final_model$fit$objective, "survival:aft")) {
-
-            # --- FIX: Robust Matrix Preparation (Same as risk calculation) ---
-            expected_features <- final_model$fit$feature_names
             current_predictors <- pred_predictors
-            if(is.null(current_predictors)) current_predictors <- data.frame()
-
-            n_rows_pred <- nrow(current_predictors)
-            if(n_rows_pred == 0 && nrow(test_data) > 0) n_rows_pred <- nrow(test_data)
-
-            mat_data <- matrix(0, nrow = n_rows_pred, ncol = length(expected_features))
-            colnames(mat_data) <- expected_features
-
-            common_cols <- intersect(names(current_predictors), expected_features)
-            if(length(common_cols) > 0) {
-              for(col in common_cols) {
-                val <- current_predictors[[col]]
-                if(is.factor(val) || is.character(val)) val <- as.numeric(as.factor(val))
-                mat_data[, col] <- as.numeric(val)
-              }
+            if (is.null(current_predictors)) {
+              current_predictors <- data.frame(matrix(nrow = n_obs, ncol = 0L))
             }
-
-            predictor_matrix <- mat_data # Use the safe matrix
-
-            # Create DMatrix
-            dtest <- tryCatch(
-              xgboost::xgb.DMatrix(data = predictor_matrix, missing = NA),
-              error = function(e) NULL
-            )
-
-            lp <- NULL
-            if(!is.null(dtest)) {
-              lp <- tryCatch(predict(final_model$fit$booster, dtest), error = function(e) NULL)
-            }
-            # --- END OF FIX ---
-
-            if(!is.null(lp)) {
-              # Get model parameters stored by fastml.
-              dist <- final_model$fit$aft_distribution
+            lp <- fastml_xgb_predict_lp(final_model$fit, current_predictors)
+            if (!is.null(lp) && length(lp) == n_obs && any(is.finite(lp))) {
+              dist <- tolower(as.character(final_model$fit$aft_distribution %||% "logistic")[1])
               scale <- final_model$fit$aft_scale
-
-              # Calculate the survival probability matrix.
-              if (dist == "logistic") {
-                surv_prob_mat <- matrix(NA_real_, nrow = n_obs, ncol = length(eval_times))
-                for (i in seq_along(eval_times)) {
-                  t <- eval_times[i]
-                  if (t > 0) {
-                    z <- (log(t) - lp) / scale
-                    surv_prob_mat[, i] <- 1 / (1 + exp(z))
-                  } else {
-                    surv_prob_mat[, i] <- 1
-                  }
-                }
+              if (dist %in% c("logistic", "normal", "extreme")) {
+                surv_prob_mat <- fastml_aft_survival_prob(eval_times, lp, dist, scale)
               } else {
-                warning(paste("AFT distribution", dist, "is not supported. Skipping survival matrix."))
+                warning(paste("AFT distribution", dist, "is not supported. Skipping survival matrix."), call. = FALSE)
                 surv_prob_mat <- NULL
               }
               aft_mu <- lp
             } else {
               surv_prob_mat <- NULL
             }
-
           } else {
             surv_prob_mat <- NULL
           }
-          # --- END: Corrected XGBoost AFT Block ---
         } else {
-          surv_fit <- tryCatch(
-            survival::survfit(final_model$fit, newdata = newdata_survfit),
-            error = function(e)
-              NULL
+          surv_prob_mat <- fastml_coxph_survfit_matrix(
+            final_model$fit,
+            newdata_survfit,
+            eval_times,
+            n_obs
           )
-          surv_prob_mat <- build_survfit_matrix(surv_fit, eval_times, n_obs)
         }
       } else {
         surv_pred <- tryCatch(
@@ -1654,41 +1551,11 @@ process_model <- function(model_obj,
         inherits(final_model, "fastml_native_survival") &&
         inherits(final_model$fit, "fastml_xgb_survival") &&
         identical(final_model$fit$objective, "survival:aft")) {
-
-      # --- FIX: Robust Matrix Preparation in Retry Block ---
-      expected_features <- final_model$fit$feature_names
       retry_predictors <- pred_predictors
-      if (is.null(retry_predictors)) retry_predictors <- data.frame()
-
-      n_rows_pred <- nrow(retry_predictors)
-      if(n_rows_pred == 0 && nrow(test_data) > 0) n_rows_pred <- nrow(test_data)
-
-      mat_data <- matrix(0, nrow = n_rows_pred, ncol = length(expected_features))
-      colnames(mat_data) <- expected_features
-
-      common_cols <- intersect(names(retry_predictors), expected_features)
-      if(length(common_cols) > 0) {
-        for(col in common_cols) {
-          val <- retry_predictors[[col]]
-          if(is.factor(val) || is.character(val)) val <- as.numeric(as.factor(val))
-          mat_data[, col] <- as.numeric(val)
-        }
+      if (is.null(retry_predictors)) {
+        retry_predictors <- data.frame(matrix(nrow = n_obs, ncol = 0L))
       }
-
-      dretry <- tryCatch(
-        xgboost::xgb.DMatrix(data = mat_data, missing = NA),
-        error = function(e) NULL
-      )
-
-      lp_retry <- if(!is.null(dretry)) {
-        tryCatch(
-          predict(final_model$fit$booster, dretry),
-          error = function(e) NULL
-        )
-      } else {
-        NULL
-      }
-      # --- END FIX ---
+      lp_retry <- fastml_xgb_predict_lp(final_model$fit, retry_predictors)
       if (!is.null(lp_retry)) {
         lp_retry <- as.numeric(lp_retry)
         if (length(lp_retry) != n_obs && length(lp_retry) > 0) {
@@ -1711,15 +1578,26 @@ process_model <- function(model_obj,
 
     # Align risk direction: higher values should imply worse survival.
     # If predicted risk is positively associated with survival probability,
-    # flip its sign to keep concordance metrics consistent.
-    if (length(risk) == n_obs &&
+    # flip its sign to keep concordance metrics consistent. Guard against
+    # near-constant risk or survival vectors where IEEE-754 rounding noise
+    # can produce a tiny positive correlation (e.g. +6e-17) and spuriously
+    # invert well-oriented models.
+    is_stratified_cox_model <- inherits(final_model, "fastml_native_survival") &&
+      identical(final_model$type, "stratified_cox")
+    if (!is_stratified_cox_model &&
+        length(risk) == n_obs &&
         length(surv_prob) == n_obs &&
         any(is.finite(risk)) &&
         any(is.finite(surv_prob))) {
-      cor_dir <- suppressWarnings(stats::cor(risk, surv_prob,
-                                             use = "pairwise.complete.obs"))
-      if (is.finite(cor_dir) && cor_dir > 0) {
-        risk <- -risk
+      sd_risk <- suppressWarnings(stats::sd(risk, na.rm = TRUE))
+      sd_surv <- suppressWarnings(stats::sd(surv_prob, na.rm = TRUE))
+      if (is.finite(sd_risk) && sd_risk > 1e-12 &&
+          is.finite(sd_surv) && sd_surv > 1e-12) {
+        cor_dir <- suppressWarnings(stats::cor(risk, surv_prob,
+                                               use = "pairwise.complete.obs"))
+        if (is.finite(cor_dir) && cor_dir > 1e-6) {
+          risk <- -risk
+        }
       }
     }
 
@@ -1786,11 +1664,9 @@ process_model <- function(model_obj,
     }
 
     risk_group <- assign_risk_group(risk)
-    ibrier_normalize <- if (identical(survival_metric_convention, "tidymodels")) {
-      "n"
-    } else {
-      "non_missing"
-    }
+    # Use Graf et al. (1999) IPCW estimator (denominator = n) for both
+    # fastml and tidymodels conventions so Brier/IBS are not inflated under censoring.
+    ibrier_normalize <- "n"
     ibrier_include_zero <- !identical(survival_metric_convention, "tidymodels")
 
     ibs_curve_full <- rep(NA_real_, length(eval_times))
@@ -1835,7 +1711,7 @@ process_model <- function(model_obj,
       if (length(unique(risk_vals)) > 1) {
         surv_valid <- surv_obj[risk_valid]
         harrell_c <- tryCatch(
-          survival::concordance(surv_valid ~ risk_vals)$concordance,
+          survival::concordance(surv_valid ~ risk_vals, reverse = TRUE)$concordance,
           error = function(e)
             NA_real_
         )
@@ -1855,16 +1731,6 @@ process_model <- function(model_obj,
       censor_eval_train
     )
     uno_c <- clamp01(uno_c)
-
-    # If Harrell and Uno disagree on direction (e.g., Harrell < 0.5 but Uno > 0.5),
-    # mirror Harrell so that higher still means worse survival.
-    if (is.finite(harrell_c) && is.finite(uno_c)) {
-      if (harrell_c < 0.5 && uno_c > 0.5) {
-        harrell_c <- 1 - harrell_c
-      } else if (harrell_c > 0.5 && uno_c < 0.5) {
-        harrell_c <- 1 - harrell_c
-      }
-    }
     if (!limited_metrics) {
       ibs_point <- clamp01(ibs_point)
       if (length(brier_time_values) > 0) {
@@ -1909,7 +1775,7 @@ process_model <- function(model_obj,
         if (length(unique(risk_vals_sub)) > 1) {
           surv_valid_sub <- surv_sub[risk_valid_sub]
           harrell_sub <- tryCatch(
-            survival::concordance(surv_valid_sub ~ risk_vals_sub)$concordance,
+            survival::concordance(surv_valid_sub ~ risk_vals_sub, reverse = TRUE)$concordance,
             error = function(e)
               NA_real_
           )
@@ -1928,14 +1794,6 @@ process_model <- function(model_obj,
         censor_eval_train
       )
       uno_sub <- clamp01(uno_sub)
-
-      if (is.finite(harrell_sub) && is.finite(uno_sub)) {
-        if (harrell_sub < 0.5 && uno_sub > 0.5) {
-          harrell_sub <- 1 - harrell_sub
-        } else if (harrell_sub > 0.5 && uno_sub < 0.5) {
-          harrell_sub <- 1 - harrell_sub
-        }
-      }
       if (limited_metrics) {
         vals <- c(harrell_sub, uno_sub)
         names(vals) <- metric_names

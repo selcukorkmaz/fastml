@@ -85,7 +85,7 @@ define_lightgbm_spec <- function(task, train_data, label, tuning = FALSE, engine
 #' @noRd
 define_xgboost_spec <- function(task, train_data, label, tuning = FALSE, engine = "xgboost", early_stopping = FALSE) {
   num_predictors <- ncol(train_data %>% dplyr::select(-dplyr::all_of(label)))
-  defaults <- get_default_params("xgboost", num_predictors)
+  defaults <- get_default_params("xgboost", task = task, num_predictors = num_predictors, engine = engine)
 
   if (tuning) {
     model_spec <- boost_tree(

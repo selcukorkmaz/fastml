@@ -148,11 +148,18 @@ counterfactual_explain <- function(object,
     }
   }
 
-  # 4. Plot (UPDATED: Added specific Y-axis label)
+  # 4. Plot (task-appropriate Y-axis label)
+  y_label <- if (identical(prep$task, "classification")) {
+    paste("Predicted Probability of", positive_class)
+  } else if (identical(prep$task, "regression")) {
+    "Predicted Value"
+  } else {
+    "Predicted Outcome"
+  }
   plot_obj <- tryCatch(
     suppressWarnings(
       plot(profile, variables = if (length(final_vars) > 0) final_vars else NULL) +
-        ggplot2::labs(y = paste("Predicted Probability of", positive_class))
+        ggplot2::labs(y = y_label)
     ),
     error = function(e) NULL
   )

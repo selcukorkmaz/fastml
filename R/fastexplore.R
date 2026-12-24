@@ -104,7 +104,7 @@ fastexplore <- function(
 
   data <- dplyr::mutate(
     data,
-    dplyr::across(where(is.integer), as.numeric),
+    dplyr::across(where(function(x) is.integer(x) && !inherits(x, c("Date", "POSIXt", "factor"))), as.numeric),
     dplyr::across(where(is.character), as.factor)
   )
 
@@ -190,7 +190,7 @@ fastexplore <- function(
   )
 
   potential_id_cols <- Filter(function(col) dplyr::n_distinct(data[[col]]) == nrow(data), names(data))
-  date_time_cols <- names(Filter(function(x) inherits(data[[x]], c("Date", "POSIXct", "POSIXt")), names(data)))
+  date_time_cols <- Filter(function(x) inherits(data[[x]], c("Date", "POSIXct", "POSIXt")), names(data))
 
   summary_stats <- NULL
   if (length(numeric_cols) > 0) {
@@ -269,7 +269,17 @@ fastexplore <- function(
     if (use_upset_missing && has_missing && safe_require("UpSetR")) {
       missing_df <- data
       missing_df[] <- lapply(missing_df, function(x) as.integer(is.na(x)))
-      upset_plot <- UpSetR::upset(as.data.frame(missing_df), nsets = min(ncol(missing_df), 6), keep.order = TRUE)
+      na_cols <- names(missing_df)[vapply(missing_df, function(v) sum(v) > 0L, logical(1))]
+      if (length(na_cols) >= 2L) {
+        upset_plot <- tryCatch(
+          UpSetR::upset(
+            as.data.frame(missing_df[, na_cols, drop = FALSE]),
+            nsets = min(length(na_cols), 6L),
+            keep.order = TRUE
+          ),
+          error = function(e) NULL
+        )
+      }
     }
   }
 
@@ -529,24 +539,29 @@ perform_normality_tests <- function(data, numeric_cols, normality_tests) {
 
   for (col in numeric_cols) {
     col_data <- na.omit(data[[col]])
-    if (length(col_data) == 0) next
+    if (length(col_data) == 0 || length(unique(col_data)) <= 1L) next
 
     if ("shapiro" %in% normality_tests && length(col_data) >= 3 && length(col_data) <= 5000) {
-      sw <- stats::shapiro.test(col_data)
-      results_df <- dplyr::bind_rows(results_df, tibble::tibble(
-        Column = col,
-        Test = "Shapiro-Wilk",
-        P_Value = sw$p.value
-      ))
+      sw <- tryCatch(stats::shapiro.test(col_data), error = function(e) NULL)
+      if (!is.null(sw)) {
+        results_df <- dplyr::bind_rows(results_df, tibble::tibble(
+          Column = col,
+          Test = "Shapiro-Wilk",
+          P_Value = sw$p.value
+        ))
+      }
     }
 
     if ("ks" %in% normality_tests && length(col_data) > 0) {
-      ks <- suppressWarnings(stats::ks.test(x = scale(col_data), y = "pnorm"))
-      results_df <- dplyr::bind_rows(results_df, tibble::tibble(
-        Column = col,
-        Test = "Kolmogorov-Smirnov",
-        P_Value = ks$p.value
-      ))
+      col_sd <- stats::sd(col_data)
+      if (is.finite(col_sd) && col_sd > 0) {
+        ks <- suppressWarnings(stats::ks.test(x = scale(col_data), y = "pnorm"))
+        results_df <- dplyr::bind_rows(results_df, tibble::tibble(
+          Column = col,
+          Test = "Kolmogorov-Smirnov",
+          P_Value = ks$p.value
+        ))
+      }
     }
   }
 

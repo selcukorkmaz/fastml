@@ -62,10 +62,16 @@ reference:
       - predict_survival
 
   - title: Inspect results
-    desc: Summaries, plots, and accessors for a fitted fastml object.
+    desc: Summaries, plots, model comparisons, and tidy accessors for a fitted fastml object.
     contents:
+      - print.fastml
       - summary.fastml
       - plot.fastml
+      - collect_metrics.fastml
+      - collect_predictions.fastml
+      - compare_models
+      - print.fastml_comparison
+      - plot.fastml_comparison
       - plot.fastml_stability
       - print.fastml_stability
       - get_best_model_idx
@@ -126,6 +132,7 @@ reference:
       - fastml_guard_validate_indices
       - fastml_normalize_survival_status
       - fastml_prepare_explainer_inputs
+      - fastml-reexports
       - flatten_and_rename_models
       - format_default_override_warning
       - get_surv_info

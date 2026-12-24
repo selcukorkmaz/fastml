@@ -155,7 +155,7 @@ define_logistic_reg_spec <- function(task, tuning = FALSE, engine = "glm") {
       }
       model_spec <- model_spec %>% set_mode("classification")
 
-    } else if (engine %in% c("brulee", "glmnet", "h2o", "LiblineaR", "spark")) {
+    } else if (engine %in% c("brulee", "glmnet", "h2o", "spark")) {
       model_spec <- logistic_reg(
         penalty = tune(),
         mixture = tune()
@@ -165,7 +165,7 @@ define_logistic_reg_spec <- function(task, tuning = FALSE, engine = "glm") {
           set_engine("brulee",
                      optimizer = "SGD",
                      epochs = 50L,
-                     learn_rate = 1,    # raw 0.01 -> log10(0.01) = -2
+                     learn_rate = 0.01,
                      momentum = 0.9,
                      batch_size = 32,
                      stop_iter = 5L,
@@ -176,14 +176,21 @@ define_logistic_reg_spec <- function(task, tuning = FALSE, engine = "glm") {
       } else if (engine == "h2o") {
         model_spec <- model_spec %>%
           set_engine("h2o", compute_p_values = FALSE, lambda_search = TRUE)
-      } else if (engine == "LiblineaR") {
-        model_spec <- model_spec %>%
-          set_engine("LiblineaR", cost = Inf, verbose = FALSE)
       } else if (engine == "spark") {
         model_spec <- model_spec %>%
           set_engine("spark", standardization = TRUE, reg_param = 0.0, elastic_net_param = 0.0)
       }
       model_spec <- model_spec %>% set_mode("classification")
+
+    } else if (engine == "LiblineaR") {
+      # LiblineaR rejects intermediate elastic-net mixture values (e.g. 0.5);
+      # keep mixture fixed at 0 (L2) when tuning penalty by default.
+      model_spec <- logistic_reg(
+        penalty = tune(),
+        mixture = 0
+      ) %>%
+        set_engine("LiblineaR", verbose = FALSE) %>%
+        set_mode("classification")
 
     } else if (engine == "keras") {
       model_spec <- logistic_reg(
@@ -219,7 +226,7 @@ define_logistic_reg_spec <- function(task, tuning = FALSE, engine = "glm") {
         set_engine("brulee",
                    optimizer = "SGD",
                    epochs = 50L,
-                   learn_rate = 1,
+                   learn_rate = 0.01,
                    momentum = 0.9,
                    batch_size = 32,
                    stop_iter = 5L,
@@ -235,7 +242,7 @@ define_logistic_reg_spec <- function(task, tuning = FALSE, engine = "glm") {
         set_engine("keras", hidden_units = 1, act = "linear")
     } else if (engine == "LiblineaR") {
       model_spec <- model_spec %>%
-        set_engine("LiblineaR", cost = Inf, verbose = FALSE)
+        set_engine("LiblineaR", verbose = FALSE)
     } else if (engine == "spark") {
       model_spec <- model_spec %>%
         set_engine("spark", standardization = TRUE, reg_param = 0.0, elastic_net_param = 0.0)
@@ -288,8 +295,18 @@ define_multinomial_reg_spec <- function(task, tuning = FALSE, engine) {
       stop("Unsupported engine specified for multinom_reg")
     }
   } else {
-    # When not tuning, use the default settings provided by multinom_reg()
-    model_spec <- multinom_reg()
+    # When not tuning, pass engine-specific defaults (required for glmnet penalty)
+    defaults <- get_default_params("multinom_reg", task = task, engine = engine)
+    pen_val <- if (!is.null(defaults)) defaults$penalty else NULL
+    mix_val <- if (!is.null(defaults)) defaults$mixture else NULL
+    if (identical(engine, "glmnet") && (is.null(pen_val) || !is.finite(pen_val))) {
+      pen_val <- 0.01
+    }
+    if (engine %in% c("nnet", "keras")) {
+      model_spec <- multinom_reg(penalty = pen_val)
+    } else {
+      model_spec <- multinom_reg(penalty = pen_val, mixture = mix_val)
+    }
   }
 
   # Set the model mode.

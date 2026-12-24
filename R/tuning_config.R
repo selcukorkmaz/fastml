@@ -217,6 +217,8 @@ print_tuning_presets <- function() {
 #' @export
 get_tuning_params_for_complexity <- function(algo, train_data, label, engine,
                                              complexity = "balanced") {
+  complexity <- match.arg(complexity, c("balanced", "quick", "thorough", "exhaustive"))
+
   # Get base parameters
   base_params <- get_default_tune_params(algo, train_data, label, engine)
 
@@ -224,45 +226,74 @@ get_tuning_params_for_complexity <- function(algo, train_data, label, engine,
     return(NULL)
   }
 
-  # Get complexity configuration
-  config <- get_tuning_complexity(complexity)
-  scale <- config$param_range_scale
+  if (identical(complexity, "balanced")) {
+    return(base_params)
+  }
 
-  # Scale continuous parameter ranges
+  num_predictors <- max(1L, ncol(train_data %>% dplyr::select(-dplyr::all_of(label))))
+  int_params <- c("trees", "min_n", "mtry", "tree_depth", "neighbors", "hidden_units", "epochs", "num_comp")
+  log_params <- c("penalty", "learn_rate", "loss_reduction", "cost_complexity", "rbf_sigma", "cost")
+
+  # For thorough / exhaustive, start from expanded ranges when defined for the algorithm
+  if (complexity %in% c("thorough", "exhaustive")) {
+    expanded <- get_expanded_tune_params(algo, train_data, label, engine)
+    if (!is.null(expanded)) {
+      if (identical(complexity, "thorough")) {
+        return(expanded)
+      }
+      base_params <- expanded
+      scale <- 1.5 / 1.3
+    } else {
+      scale <- get_tuning_complexity(complexity)$param_range_scale
+    }
+  } else {
+    scale <- get_tuning_complexity(complexity)$param_range_scale
+  }
+
+  # Scale continuous/integer parameter ranges safely within valid dials domains
   scaled_params <- lapply(names(base_params), function(param_name) {
     param_range <- base_params[[param_name]]
 
-    if (is.null(param_range) || length(param_range) < 2) {
+    if (is.null(param_range) || !is.numeric(param_range) || length(param_range) < 2L) {
       return(param_range)
     }
 
-    # Check if this is a log-scale parameter (typically negative values or very small)
-    is_log_scale <- any(param_range < 0) ||
-      (all(param_range > 0) && max(param_range) / min(param_range) > 100)
+    is_log_scale <- param_name %in% log_params || any(param_range < 0)
+    mid <- mean(param_range)
+    half_width <- (param_range[2] - param_range[1]) / 2
+    new_half_width <- half_width * scale
+    new_range <- c(mid - new_half_width, mid + new_half_width)
 
-    if (is_log_scale) {
-      # For log-scale parameters, scale the range width
-      mid <- mean(param_range)
-      half_width <- (param_range[2] - param_range[1]) / 2
-      new_half_width <- half_width * scale
-      c(mid - new_half_width, mid + new_half_width)
-    } else {
-      # For linear-scale parameters
-      mid <- mean(param_range)
-      half_width <- (param_range[2] - param_range[1]) / 2
-      new_half_width <- half_width * scale
-      new_range <- c(mid - new_half_width, mid + new_half_width)
-
-      # Ensure non-negative for parameters that should be positive
-      if (param_name %in% c("trees", "min_n", "neighbors", "hidden_units", "epochs", "num_comp")) {
-        new_range <- pmax(new_range, 1)
+    if (!is_log_scale) {
+      if (param_name %in% int_params) {
+        new_range <- c(max(1L, as.integer(round(new_range[1]))),
+                       max(1L, as.integer(round(new_range[2]))))
+        if (param_name == "mtry") {
+          new_range <- pmin(new_range, num_predictors)
+        }
+        if (new_range[2] < new_range[1]) {
+          new_range[2] <- new_range[1]
+        }
+      } else if (param_name == "sample_size") {
+        new_range <- pmin(pmax(new_range, 0.2), 1.0)
+      } else if (param_name == "mixture") {
+        new_range <- pmin(pmax(new_range, 0.0), 1.0)
+      } else if (param_name == "smoothness") {
+        new_range <- pmax(new_range, 0.1)
+      } else if (param_name == "Laplace") {
+        new_range <- pmax(new_range, 0.0)
+      } else if (param_name == "dist_power") {
+        new_range <- pmax(new_range, 1.0)
+      } else if (param_name == "margin") {
+        new_range <- pmin(pmax(new_range, 0.001), 0.5)
       }
-      if (param_name %in% c("sample_size", "mixture")) {
-        new_range <- pmin(pmax(new_range, 0), 1)
-      }
-
-      new_range
+    } else if (param_name == "cost_complexity") {
+      new_range[2] <- min(new_range[2], 0)
+    } else if (param_name == "learn_rate") {
+      new_range[2] <- min(new_range[2], 0)
     }
+
+    new_range
   })
   names(scaled_params) <- names(base_params)
 
@@ -285,12 +316,12 @@ get_tuning_params_for_complexity <- function(algo, train_data, label, engine,
 #' @keywords internal
 #' @export
 get_expanded_tune_params <- function(algo, train_data, label, engine) {
-  num_predictors <- ncol(train_data) - 1
+  num_predictors <- max(1L, ncol(train_data %>% dplyr::select(-dplyr::all_of(label))))
 
   switch(algo,
          # Random Forest - expanded ranges
          "rand_forest" = list(
-           mtry = c(1, min(num_predictors, max(2, floor(num_predictors * 0.8)))),
+           mtry = c(1, max(1, min(num_predictors, max(2, floor(num_predictors * 0.8))))),
            trees = c(100, 1000),
            min_n = c(1, 20)
          ),
@@ -304,7 +335,7 @@ get_expanded_tune_params <- function(algo, train_data, label, engine) {
            loss_reduction = c(-10, 1),
            min_n = c(1, 15),
            sample_size = c(0.5, 1.0),
-           mtry = c(0.5, 1.0)  # As proportion for xgboost
+           mtry = c(1, num_predictors)
          ),
 
          # LightGBM - comprehensive tuning
@@ -316,13 +347,15 @@ get_expanded_tune_params <- function(algo, train_data, label, engine) {
            loss_reduction = c(-10, 1),
            min_n = c(5, 50),
            sample_size = c(0.5, 1.0),
-           mtry = c(0.5, 1.0)
+           mtry = c(1, num_predictors)
          ),
 
          # Logistic Regression (regularized)
          "logistic_reg" = {
-           if (engine %in% c("glmnet", "brulee", "LiblineaR", "spark", "h2o")) {
+           if (engine %in% c("glmnet", "brulee", "spark", "h2o")) {
              list(penalty = c(-6, 1), mixture = c(0, 1))
+           } else if (engine %in% c("LiblineaR", "keras")) {
+             list(penalty = c(-6, 1), mixture = NULL)
            } else {
              list(penalty = NULL, mixture = NULL)
            }
@@ -330,10 +363,10 @@ get_expanded_tune_params <- function(algo, train_data, label, engine) {
 
          # Multinomial Regression
          "multinom_reg" = {
-           if (engine %in% c("glmnet", "brulee")) {
+           if (engine %in% c("glmnet", "brulee", "spark", "h2o")) {
              list(penalty = c(-6, 1), mixture = c(0, 1))
-           } else if (engine == "nnet") {
-             list(penalty = c(0, 1))
+           } else if (engine %in% c("nnet", "keras")) {
+             list(penalty = c(-6, 0), mixture = NULL)
            } else {
              list(penalty = c(-6, 1), mixture = c(0, 1))
            }
@@ -362,14 +395,14 @@ get_expanded_tune_params <- function(algo, train_data, label, engine) {
 
          # K-Nearest Neighbors
          "nearest_neighbor" = list(
-           neighbors = c(1, min(50, floor(sqrt(nrow(train_data))))),
+           neighbors = c(1, max(2, min(50, floor(sqrt(nrow(train_data)))))),
            weight_func = c("rectangular", "triangular", "epanechnikov", "gaussian"),
            dist_power = c(1, 2)
          ),
 
          # Naive Bayes
          "naive_Bayes" = list(
-           smoothness = c(0, 2),
+           smoothness = c(0.1, 2),
            Laplace = c(0, 2)
          ),
 
@@ -398,7 +431,7 @@ get_expanded_tune_params <- function(algo, train_data, label, engine) {
 
          # PLS
          "pls" = list(
-           num_comp = c(1, min(20, num_predictors))
+           num_comp = c(1, max(1, min(20, num_predictors)))
          ),
 
          # C5 Rules

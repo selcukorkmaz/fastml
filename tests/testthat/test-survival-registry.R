@@ -38,32 +38,54 @@ test_that("every advertised survival family fits under a holdout", {
   }
 })
 
-test_that("families outside the guarded path refuse resampling", {
+test_that("native survival families support guarded resampling under CV", {
   skip_on_cran()
   library(censored)
   d <- canonical()
-  native <- c("parametric_surv", "piecewise_exp", "royston_parmar", "xgboost_aft", "xgboost")
+  native <- c("xgboost_aft", "xgboost")
+  if (requireNamespace("flexsurv", quietly = TRUE)) {
+    native <- c("parametric_surv", "piecewise_exp", native)
+  }
+  if (requireNamespace("rstpm2", quietly = TRUE)) {
+    native <- c(native, "royston_parmar")
+  }
   for (algo in native) {
-    expect_error(
-      suppressWarnings(fastml(data = d, label = c("time", "status"), task = "survival",
-                              algorithms = algo, resampling_method = "cv", folds = 3,
-                              bootstrap_ci = FALSE, verbose = FALSE)),
-      info = algo
-    )
+    fm <- suppressWarnings(fastml(
+      data = d, label = c("time", "status"), task = "survival",
+      algorithms = algo, resampling_method = "cv", folds = 3,
+      bootstrap_ci = FALSE, verbose = FALSE, seed = 42
+    ))
+    expect_s3_class(fm, "fastml")
+    expect_identical(fm$selection$source, "resampling", info = algo)
+    expect_equal(length(fm$resampling_results), 1L, info = algo)
+    expect_true(nrow(fm$resampling_results[[1L]]$folds) > 0, info = algo)
   }
 })
 
-test_that("xgboost_aft refuses rather than silently disabling resampling", {
+test_that("xgboost_aft runs cleanly under both guarded CV and holdout", {
   skip_on_cran()
   library(censored)
   d <- canonical()
+  fm_cv <- suppressWarnings(fastml(
+    data = d, label = c("time", "status"), task = "survival",
+    algorithms = "xgboost_aft", resampling_method = "cv", folds = 3,
+    bootstrap_ci = FALSE, verbose = FALSE, seed = 42
+  ))
+  expect_s3_class(fm_cv, "fastml")
+  expect_identical(fm_cv$selection$source, "resampling")
+  expect_equal(nrow(fm_cv$oof_predictions[[1L]]), nrow(fm_cv$raw_train_data))
+
+  # nested_cv remains unsupported for survival and refuses cleanly
   expect_error(
-    suppressWarnings(fastml(data = d, label = c("time", "status"), task = "survival",
-                            algorithms = "xgboost_aft", resampling_method = "cv", folds = 3,
-                            bootstrap_ci = FALSE, verbose = FALSE)),
-    "Resampling and tuning are not available"
+    suppressWarnings(fastml(
+      data = d, label = c("time", "status"), task = "survival",
+      algorithms = "xgboost_aft", resampling_method = "nested_cv",
+      outer_folds = 2, folds = 2, bootstrap_ci = FALSE, verbose = FALSE
+    )),
+    "Nested resampling for survival tasks is not yet supported"
   )
-  # and the supported configuration still works
+
+  # and the holdout configuration still works
   expect_s3_class(fit_holdout(d, "xgboost_aft"), "fastml")
 })
 

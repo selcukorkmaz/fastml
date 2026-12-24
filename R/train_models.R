@@ -1,4 +1,5 @@
-make_grouped_cv <- function(data, group_cols, v = 5, strata = NULL, repeats = 1) {
+make_grouped_cv <- function(data, group_cols, v = 5, strata = NULL, repeats = 1,
+                            warn_on_unstratified = TRUE) {
   if (is.null(group_cols) || length(group_cols) == 0) {
     stop("'group_cols' must be provided when using grouped resampling.")
   }
@@ -57,24 +58,43 @@ make_grouped_cv <- function(data, group_cols, v = 5, strata = NULL, repeats = 1)
       strata <- NULL
     } else {
       strata_sym <- rlang::sym(strata)
-      groups_per_stratum <- prepared_data %>%
+      # rsample::group_vfold_cv() requires the stratification column to be
+      # constant within each group. When groups naturally span multiple strata,
+      # skip stratification cleanly rather than letting rsample error.
+      strata_per_group <- prepared_data %>%
         dplyr::distinct(!!group_sym, !!strata_sym) %>%
-        dplyr::count(!!strata_sym, name = "n_groups")
-      insufficient <- groups_per_stratum[groups_per_stratum$n_groups < v, , drop = FALSE]
-      if (nrow(insufficient) > 0) {
-        strata_values <- unique(insufficient[[rlang::as_string(strata_sym)]])
-        warning(
-          sprintf(
-            paste0(
-              "Unable to stratify grouped folds because the following strata have fewer than %d groups: %s.",
-              " Proceeding without stratification."
-            ),
-            v,
-            paste(strata_values, collapse = ", ")
+        dplyr::count(!!group_sym, name = "n_strata")
+      if (any(strata_per_group$n_strata > 1L)) {
+        if (isTRUE(warn_on_unstratified)) {
+          warning(
+            sprintf(
+              "Stratification variable '%s' is not constant within each group. Proceeding without stratification.",
+              strata
+            )
           )
-        )
+        }
         strata <- NULL
         strata_sym <- NULL
+      } else {
+        groups_per_stratum <- prepared_data %>%
+          dplyr::distinct(!!group_sym, !!strata_sym) %>%
+          dplyr::count(!!strata_sym, name = "n_groups")
+        insufficient <- groups_per_stratum[groups_per_stratum$n_groups < v, , drop = FALSE]
+        if (nrow(insufficient) > 0) {
+          strata_values <- unique(insufficient[[rlang::as_string(strata_sym)]])
+          warning(
+            sprintf(
+              paste0(
+                "Unable to stratify grouped folds because the following strata have fewer than %d groups: %s.",
+                " Proceeding without stratification."
+              ),
+              v,
+              paste(strata_values, collapse = ", ")
+            )
+          )
+          strata <- NULL
+          strata_sym <- NULL
+        }
       }
     }
   } else {
@@ -294,7 +314,8 @@ make_nested_cv <- function(data,
       group_cols = group_cols,
       v = outer_folds,
       strata = strata,
-      repeats = 1
+      repeats = 1,
+      warn_on_unstratified = FALSE
     )
   } else {
     if (is.null(strata_sym)) {
@@ -315,7 +336,8 @@ make_nested_cv <- function(data,
         group_cols = group_cols,
         v = inner_folds,
         strata = strata,
-        repeats = 1
+        repeats = 1,
+        warn_on_unstratified = FALSE
       )
     } else {
       if (is.null(strata_sym)) {
@@ -609,18 +631,20 @@ fastml_run_nested_cv <- function(workflow_spec,
                                  update_params_fn,
                                  multiclass_auc = "macro",
                                  survival_metric_convention = "fastml",
-                                 grid_levels = 3L) {
+                                 grid_levels = 3L,
+                                 summaryFunction = NULL) {
   if (!inherits(nested_resamples, "rset") ||
       is.null(nested_resamples$inner_resamples)) {
     stop("'nested_resamples' must be a nested resampling object with inner resamples.")
   }
 
-  outer_ids <- nested_resamples$id
-  inner_list <- nested_resamples$inner_resamples
   outer_splits <- nested_resamples$splits
+  outer_ids <- fastml_extract_fold_labels(nested_resamples, length(outer_splits))
+  inner_list <- nested_resamples$inner_resamples
 
   inner_results <- vector("list", length(outer_splits))
   outer_metrics <- vector("list", length(outer_splits))
+  outer_preds <- vector("list", length(outer_splits))
   best_params_list <- vector("list", length(outer_splits))
 
   metric_direction <- tryCatch({
@@ -677,8 +701,10 @@ fastml_run_nested_cv <- function(workflow_spec,
 
       grid_current <- NULL
       if (!is.null(params_current) && nrow(params_current) > 0) {
-        if (tuning_strategy == "grid" && !adaptive) {
-          grid_current <- grid_regular(params_current, levels = grid_levels)
+        has_user_params <- length(attr(engine_tune_params, "fastml_user_supplied")) > 0L
+        if ((tuning_strategy == "grid" && !adaptive) || (adaptive && has_user_params)) {
+          levels_current <- fastml_grid_levels(params_current, engine_tune_params, grid_levels)
+          grid_current <- grid_regular(params_current, levels = levels_current)
         }
       }
 
@@ -770,6 +796,7 @@ fastml_run_nested_cv <- function(workflow_spec,
             train_data = outer_train,
             metric = metric,
             metrics = if (!is.null(my_metrics)) my_metrics else metrics,
+            summaryFunction = summaryFunction,
             eval_times_user = eval_times,
             bootstrap_ci = FALSE,
             bootstrap_samples = 1,
@@ -789,6 +816,14 @@ fastml_run_nested_cv <- function(workflow_spec,
             outer_id = outer_ids[[i]],
             .n = nrow(outer_assess)
           )
+        if (!is.null(eval_result$predictions)) {
+          outer_preds[[i]] <- fastml_prepare_oof_slice(
+            pred_df = eval_result$predictions,
+            split = current_split,
+            fold_label = outer_ids[[i]],
+            task = task
+          )
+        }
       }
     }
   }
@@ -796,6 +831,12 @@ fastml_run_nested_cv <- function(workflow_spec,
   outer_metrics <- outer_metrics[!vapply(outer_metrics, is.null, logical(1))]
   outer_performance <- if (length(outer_metrics) > 0) {
     dplyr::bind_rows(outer_metrics)
+  } else {
+    NULL
+  }
+  outer_preds <- outer_preds[!vapply(outer_preds, is.null, logical(1))]
+  outer_predictions <- if (length(outer_preds) > 0) {
+    tibble::as_tibble(dplyr::bind_rows(outer_preds))
   } else {
     NULL
   }
@@ -869,8 +910,9 @@ fastml_run_nested_cv <- function(workflow_spec,
       params_final <- update_params_fn(params_final, engine_tune_params)
     }
     if (!is.null(params_final) && nrow(params_final) > 0) {
+      levels_final <- fastml_grid_levels(params_final, engine_tune_params, grid_levels)
       fallback_grid <- tryCatch(
-        grid_regular(params_final, levels = grid_levels),
+        grid_regular(params_final, levels = levels_final),
         error = function(e) NULL
       )
       if (!is.null(fallback_grid) && nrow(fallback_grid) > 0) {
@@ -925,6 +967,7 @@ fastml_run_nested_cv <- function(workflow_spec,
     details = list(
       inner_results = inner_results,
       outer_performance = outer_performance,
+      oof_predictions = outer_predictions,
       final_params = final_params,
       selected_outer_id = selected_outer_id
     )
@@ -1402,8 +1445,9 @@ train_models <- function(train_data,
         updated_obj <- tryCatch({
           try_update(param_obj, param_value)
         }, error = function(e) {
-          current_lb <- attr(param_obj, "range")$lower
-          current_ub <- attr(param_obj, "range")$upper
+          rng <- param_obj$range
+          current_lb <- if (is.list(rng)) rng$lower else NULL
+          current_ub <- if (is.list(rng)) rng$upper else NULL
 
           scaled_value <- if (map_scale) fastml_to_param_scale(param_obj, param_value) else param_value
           if (length(scaled_value) == 1) {
@@ -1440,9 +1484,37 @@ train_models <- function(train_data,
 
     resample_plan <- NULL
     if (!is.null(resamples)) {
+      inject_surv_into_rset <- function(rset_obj) {
+        if (!inherits(rset_obj, "rset") || is.null(rset_obj$splits)) {
+          return(rset_obj)
+        }
+        needed <- c(start_col, time_col, status_col)
+        needed <- needed[!is.null(needed) & nzchar(needed)]
+        for (si in seq_along(rset_obj$splits)) {
+          sp <- rset_obj$splits[[si]]
+          if (is.null(sp) || !is.data.frame(sp$data)) {
+            next
+          }
+          if (!(label %in% names(sp$data)) && length(needed) > 0L && all(needed %in% names(sp$data))) {
+            st_norm <- fastml_normalize_survival_status(sp$data[[status_col]], nrow(sp$data))$status
+            sp$data[[status_col]] <- st_norm
+            so <- if (is.null(start_col)) {
+              survival::Surv(sp$data[[time_col]], st_norm)
+            } else {
+              survival::Surv(sp$data[[start_col]], sp$data[[time_col]], st_norm)
+            }
+            attr(so, "fastml_label_cols") <- needed
+            sp$data[[label]] <- so
+            rset_obj$splits[[si]] <- sp
+          }
+        }
+        rset_obj
+      }
       if (fastml_is_resample_plan(resamples)) {
+        resamples$splits <- inject_surv_into_rset(resamples$splits)
         resample_plan <- fastml_resample_validate(resamples)
       } else if (inherits(resamples, "rset")) {
+        resamples <- inject_surv_into_rset(resamples)
         resample_plan <- fastml_new_resample_plan(
           splits = resamples,
           method = "custom",
@@ -1532,7 +1604,8 @@ train_models <- function(train_data,
         group_cols = group_cols,
         v = folds,
         strata = status_strata,
-        repeats = repeats_arg
+        repeats = repeats_arg,
+        warn_on_unstratified = FALSE
       )
       resample_plan <- fastml_new_resample_plan(
         splits = resamples_obj,
@@ -1708,6 +1781,10 @@ train_models <- function(train_data,
       prefer_parsnip <- !is.null(resamples) || !identical(resampling_method, "none") ||
         use_default_tuning || (!is.null(tune_params) && length(tune_params) > 0)
       spec_is_parsnip <- FALSE
+      engine_args_applied <- FALSE
+      use_native_guarded <- FALSE
+      native_strata_cols <- NULL
+      spec <- NULL
       apply_seed_defaults <- function() {
         engine_args <<- fastml_apply_engine_seed(engine_args, algo, engine, seed, engine_threads_val, task)
         add_determinism_warning(algo, engine, engine_args)
@@ -1739,7 +1816,7 @@ train_models <- function(train_data,
           stop("The 'survival' package is required for Cox PH. Please install it.")
         }
         apply_seed_defaults()
-        if (prefer_parsnip) {
+        if (prefer_parsnip && requireNamespace("censored", quietly = TRUE)) {
           base_spec <- parsnip::proportional_hazards(
             penalty = NULL,
             mixture = NULL
@@ -1747,20 +1824,9 @@ train_models <- function(train_data,
             parsnip::set_mode("censored regression")
           spec <- do.call(parsnip::set_engine, c(list(base_spec, engine = engine), engine_args))
           spec_is_parsnip <- TRUE
+          engine_args_applied <- TRUE
         } else {
-          prep_dat <- get_prepped_data()
-          baked_train <- prep_dat$data
-          rec_prep <- prep_dat$recipe
-          fit <- call_with_engine_params(
-            survival::coxph,
-            list(
-              formula = as.formula(paste(response_col, "~ .")),
-              data = baked_train,
-              ties = "efron"
-            ),
-            engine_args
-          )
-          spec <- create_native_spec("cox_ph", engine, fit, rec_prep)
+          use_native_guarded <- TRUE
         }
       } else if (algo == "penalized_cox") {
         if (!requireNamespace("censored", quietly = TRUE)) {
@@ -1791,13 +1857,14 @@ train_models <- function(train_data,
         spec_info <- define_penalized_cox_spec(
           task = task,
           penalty = penalty_val,
-            mixture = mixture_val,
-            engine = engine,
-            engine_params = engine_args
-          )
+          mixture = mixture_val,
+          engine = engine,
+          engine_params = engine_args
+        )
         spec <- spec_info$model_spec
         fit_engine_args <- spec_info$fit_args
         spec_is_parsnip <- TRUE
+        engine_args_applied <- TRUE
       } else if (algo %in% c("xgboost", "xgboost_aft")) {
         if (!requireNamespace("xgboost", quietly = TRUE)) {
           warning("Package 'xgboost' not installed; skipping xgboost survival model.")
@@ -1823,284 +1890,16 @@ train_models <- function(train_data,
           warning("XGBoost AFT does not support start-stop survival outcomes; skipping.")
           next
         }
-
-        defaults <- get_default_params(
-          "xgboost",
-          task,
-          num_predictors = ncol(train_data %>% dplyr::select(-dplyr::all_of(label))),
-          engine = "xgboost"
-        )
-
-        if (prefer_parsnip) {
-          # Refuse rather than approximate. parsnip exposes no 'censored
-          # regression' mode for xgboost, so the request cannot be honoured
-          # through the guarded path, and silently downgrading to a single
-          # native fit would return an unresampled number where the caller
-          # asked for a resampled one.
-          stop(
-            paste(
-              "Resampling and tuning are not available for 'xgboost_aft'.",
-              "parsnip exposes no 'censored regression' mode for xgboost, so the guarded",
-              "resampling path cannot be used for this learner. Set resampling_method =",
-              "\"none\" and omit tune_params to fit it through the native AFT",
-              "implementation, or choose a learner with a parsnip survival engine."
-            ),
-            call. = FALSE
-          )
-        }
-
-        if (prefer_parsnip) {
-          tuning_flag <- (!is.null(resamples)) && (use_default_tuning || (!is.null(tune_params) &&
-                                                   !is.null(tune_params[[algo]]) &&
-                                                   !is.null(tune_params[[algo]][[engine]])))
-          model_spec <- parsnip::boost_tree(
-            trees = if (tuning_flag) tune() else defaults$trees,
-            tree_depth = if (tuning_flag) tune() else defaults$tree_depth,
-            learn_rate = if (tuning_flag) tune() else defaults$learn_rate,
-            mtry = if (tuning_flag) tune() else defaults$mtry,
-            min_n = if (tuning_flag) tune() else defaults$min_n,
-            loss_reduction = if (tuning_flag) tune() else defaults$loss_reduction,
-            sample_size = if (tuning_flag) tune() else defaults$sample_size
-          ) %>%
-            parsnip::set_mode("censored regression")
-
-          engine_aug <- c(list(
-            model_spec,
-            engine = "xgboost",
-            objective = "survival:aft",
-            eval_metric = "aft-nloglik"
-          ), engine_args)
-          model_spec <- do.call(parsnip::set_engine, engine_aug)
-          spec <- model_spec
-          spec_is_parsnip <- TRUE
-        } else {
-          prep_dat <- get_prepped_data()
-          baked_train <- prep_dat$data
-          rec_prep <- prep_dat$recipe
-
-          predictor_cols <- setdiff(names(baked_train), response_col)
-          if (length(predictor_cols) == 0) {
-            warning("No predictors available after preprocessing; skipping xgboost survival model.")
-            next
-          }
-          predictors <- baked_train[, predictor_cols, drop = FALSE]
-          feature_names <- predictor_cols
-          design_mat <- fastml_prepare_xgb_matrix(predictors, feature_names)
-
-          if (ncol(design_mat) == 0) {
-            warning("Unable to construct a feature matrix for xgboost; skipping.")
-            next
-          }
-
-          time_vec <- as.numeric(train_data[[time_col]])
-          status_vec <- as.numeric(train_data[[status_col]])
-          valid_idx <- is.finite(time_vec) & time_vec > 0 & is.finite(status_vec)
-          if (!any(valid_idx)) {
-            warning("No valid survival outcomes available for xgboost; skipping.")
-            next
-          }
-          if (!all(valid_idx)) {
-            design_mat <- design_mat[valid_idx, , drop = FALSE]
-            time_vec <- time_vec[valid_idx]
-            status_vec <- status_vec[valid_idx]
-          }
-          if (!any(status_vec > 0, na.rm = TRUE)) {
-            warning("XGBoost AFT requires at least one observed event; skipping.")
-            next
-          }
-
-          if (any(!is.finite(time_vec) | time_vec <= 0)) {
-            stop(
-              "XGBoost AFT requires strictly positive, finite survival times. Remove or correct invalid times before fitting.",
-              call. = FALSE
-            )
-          }
-          # XGBoost's AFT objective models log(Y) = T(x) + sigma * Z and applies
-          # the logarithm to the interval bounds internally, so the bounds are
-          # supplied on the ORIGINAL time scale.  Passing log(time) here would
-          # apply the transformation twice, and yields non-finite bounds whenever
-          # a survival time is below one.
-          lower_bounds <- time_vec
-          upper_bounds <- time_vec
-          upper_bounds[status_vec <= 0 | !is.finite(status_vec)] <- Inf
-
-          dtrain <- xgboost::xgb.DMatrix(data = design_mat, label = time_vec)
-          xgboost::setinfo(dtrain, "label_lower_bound", lower_bounds)
-          xgboost::setinfo(dtrain, "label_upper_bound", upper_bounds)
-
-          max_depth <- defaults$tree_depth
-          if (is.null(max_depth) || !is.finite(max_depth)) max_depth <- 6
-          max_depth <- as.integer(max(1, round(max_depth)))
-
-          eta <- defaults$learn_rate
-          if (is.null(eta) || !is.finite(eta)) eta <- 0.1
-
-          gamma <- defaults$loss_reduction
-          if (is.null(gamma) || !is.finite(gamma)) gamma <- 0
-
-          min_child_weight <- defaults$min_n
-          if (is.null(min_child_weight) || !is.finite(min_child_weight)) min_child_weight <- 2
-
-          subsample <- defaults$sample_size
-          if (is.null(subsample) || !is.finite(subsample)) subsample <- 0.5
-
-          mtry <- defaults$mtry
-          if (is.null(mtry) || !is.finite(mtry)) {
-            colsample <- 1
-          } else {
-            colsample <- min(1, max(1, mtry) / max(1, ncol(design_mat)))
-          }
-
-          nrounds <- defaults$trees
-          if (is.null(nrounds) || !is.finite(nrounds) || nrounds <= 0) nrounds <- 50
-          nrounds <- as.integer(max(1, round(nrounds)))
-
-          params <- list(
-            objective = "survival:aft",
-            eval_metric = "aft-nloglik",
-            max_depth = max_depth,
-            eta = eta,
-            gamma = gamma,
-            min_child_weight = min_child_weight,
-            subsample = subsample,
-            colsample_bytree = colsample,
-            aft_loss_distribution = "logistic",
-            aft_loss_distribution_scale = 1,
-            verbosity = 0
-          )
-
-          # XGBoost initialises the AFT margin at log(base_score), whose default
-          # of 0.5 sits far below survival times measured in days or months.
-          # The logistic AFT loss saturates at that distance, the gradients
-          # underflow and no tree ever splits, so the fit degenerates to a
-          # constant prediction.  Anchoring base_score at the median observed
-          # time starts the optimiser on the scale of the data.
-          base_score <- suppressWarnings(stats::median(time_vec, na.rm = TRUE))
-          if (is.finite(base_score) && base_score > 0) {
-            params$base_score <- base_score
-          }
-
-          seed_val <- fastml_normalize_seed(seed)
-          if (!is.null(engine_args$seed)) {
-            seed_val <- engine_args$seed[[1]]
-            engine_args$seed <- NULL
-          }
-          # `seed_val` seeds the fit through fastml_with_seed() below.  It is
-          # deliberately not placed in `params`: the R xgboost package ignores a
-          # `seed` parameter and emits a warning on every fit.
-
-          threads_val <- engine_threads_val
-          if (!is.null(engine_args$nthread)) {
-            threads_val <- as.integer(engine_args$nthread[[1]])
-            engine_args$nthread <- NULL
-          }
-          if (!is.null(threads_val) && is.null(params$nthread)) {
-            params$nthread <- threads_val
-          }
-
-          aft_quantiles <- c(0.25, 0.5, 0.75)
-          early_stop <- defaults$stop_iter
-          if (!is.null(early_stop) && is.finite(early_stop) && early_stop <= 0) {
-            early_stop <- NULL
-          }
-
-          extra_args <- list()
-          if (length(engine_args) > 0) {
-            if (!is.null(engine_args$params)) {
-              if (!is.list(engine_args$params)) {
-                stop("Engine parameters for xgboost must provide 'params' as a list.")
-              }
-              params <- merge_engine_args(params, engine_args$params)
-              engine_args$params <- NULL
-            }
-            if (!is.null(engine_args$nrounds)) {
-              nrounds <- as.integer(engine_args$nrounds[1])
-              engine_args$nrounds <- NULL
-            }
-            if (!is.null(engine_args$early_stopping_rounds)) {
-              early_stop <- as.integer(engine_args$early_stopping_rounds[1])
-              engine_args$early_stopping_rounds <- NULL
-            }
-            if (!is.null(engine_args$quantiles)) {
-              aft_quantiles <- engine_args$quantiles
-              engine_args$quantiles <- NULL
-            }
-            if (!is.null(engine_args$aft_quantiles)) {
-              aft_quantiles <- engine_args$aft_quantiles
-              engine_args$aft_quantiles <- NULL
-            }
-            extra_args <- merge_engine_args(extra_args, engine_args)
-          }
-
-          aft_quantiles <- as.numeric(aft_quantiles)
-          aft_quantiles <- aft_quantiles[is.finite(aft_quantiles) & aft_quantiles > 0 & aft_quantiles < 1]
-          aft_quantiles <- sort(unique(aft_quantiles))
-
-          if (length(aft_quantiles) == 0) {
-            aft_quantiles <- c(0.25, 0.5, 0.75)
-          }
-
-          if (!is.finite(nrounds) || nrounds <= 0) {
-            warning("xgboost survival requires 'nrounds' > 0; skipping.")
-            next
-          }
-
-          train_args <- c(
-            list(
-              params = params,
-              data = dtrain,
-              nrounds = nrounds
-            ),
-            extra_args
-          )
-
-          if (!is.null(early_stop) && is.finite(early_stop) && early_stop > 0) {
-            train_args$early_stopping_rounds <- as.integer(early_stop)
-          }
-
-          booster <- fastml_with_seed(seed_val, function() {
-            do.call(xgboost::xgb.train, train_args)
-          })
-
-          aft_distribution <- params$aft_loss_distribution
-          if (is.null(aft_distribution) || !nzchar(as.character(aft_distribution)[1])) {
-            aft_distribution <- "logistic"
-          }
-          aft_scale <- params$aft_loss_distribution_scale
-          if (is.null(aft_scale) || !is.finite(aft_scale) || aft_scale <= 0) {
-            aft_scale <- 1
-          }
-
-          fit <- list(
-            booster = booster,
-            objective = "survival:aft",
-            feature_names = colnames(design_mat),
-            aft_distribution = as.character(aft_distribution)[1],
-            aft_scale = as.numeric(aft_scale)[1],
-            aft_quantiles = aft_quantiles
-          )
-          class(fit) <- "fastml_xgb_survival"
-
-          spec <- create_native_spec("xgboost", engine, fit, rec_prep)
-        }
+        use_native_guarded <- TRUE
       } else if (algo == "stratified_cox") {
         if (!requireNamespace("survival", quietly = TRUE)) {
           stop("The 'survival' package is required for stratified Cox. Please install it.")
         }
         apply_seed_defaults()
-        # Native-only model: warn if resampling was requested
-        if (prefer_parsnip) {
-          warning(
-            "Stratified Cox uses native survival::coxph() which does not support ",
-            "tidymodels resampling. Preprocessing will be applied to full training data. ",
-            "Cross-validation metrics will not be available for this model.",
-            call. = FALSE
-          )
-        }
         # Prefer an explicit declaration. The name-prefix rule is retained for
         # backward compatibility but is not the documented interface.
         if (is.null(strata_cols) || length(strata_cols) == 0) {
-          strata_cols <- names(train_data)[grepl("^strata", names(train_data))]
+          native_strata_cols <- names(train_data)[grepl("^strata", names(train_data))]
         } else {
           missing_strata <- setdiff(strata_cols, names(train_data))
           if (length(missing_strata) > 0) {
@@ -2110,8 +1909,9 @@ train_models <- function(train_data,
               call. = FALSE
             )
           }
+          native_strata_cols <- strata_cols
         }
-        if (length(strata_cols) == 0) {
+        if (length(native_strata_cols) == 0) {
           # A stratified Cox model is not defined without strata. Skipping it
           # silently left the caller with no model and an opaque downstream
           # failure, so the requirement is stated at the point of use.
@@ -2126,112 +1926,7 @@ train_models <- function(train_data,
             call. = FALSE
           )
         }
-        prep_dat <- get_prepped_data()
-        baked_train <- prep_dat$data
-        rec_prep <- prep_dat$recipe
-        strata_cols_present <- character()
-        strata_base_cols <- character()
-        strata_info <- list()
-        for (sc in strata_cols) {
-          # A stratifier is a grouping label rather than a modelled covariate,
-          # so both its values and its levels are read from the training frame.
-          # Reading values from the baked frame instead would desynchronise them
-          # from levels drawn from the raw frame whenever a step rescales the
-          # column, and a numeric stratifier that is normalised then becomes
-          # entirely missing.
-          source_vals <- NULL
-          if (sc %in% names(train_data)) {
-            if (nrow(baked_train) != nrow(train_data)) {
-              stop(
-                sprintf(
-                  paste(
-                    "Stratification column '%s' cannot be aligned with the training",
-                    "data because preprocessing changed the number of rows (%d to %d).",
-                    "Remove the row-altering step or supply the stratifier as a column",
-                    "that survives preprocessing."
-                  ),
-                  sc, nrow(train_data), nrow(baked_train)
-                ),
-                call. = FALSE
-              )
-            }
-            source_vals <- train_data[[sc]]
-          } else if (sc %in% names(baked_train)) {
-            source_vals <- baked_train[[sc]]
-          } else {
-            next
-          }
-          desired_levels <- if (is.factor(source_vals)) {
-            levels(source_vals)
-          } else {
-            sort(unique(source_vals))
-          }
-          desired_levels <- desired_levels[!is.na(desired_levels)]
-          if (length(desired_levels) == 0) {
-            next
-          }
-          strata_factor <- factor(source_vals, levels = desired_levels)
-          if (sum(!is.na(strata_factor)) == 0) {
-            stop(
-              sprintf(
-                "Stratification column '%s' carries no usable values.", sc
-              ),
-              call. = FALSE
-            )
-          }
-          baked_train[[sc]] <- strata_factor
-          strata_cols_present <- c(strata_cols_present, sc)
-          base_candidate <- gsub("^strata[._]*", "", sc)
-          base_candidate <- gsub("^[._]+", "", base_candidate)
-          display_name <- if (nzchar(base_candidate)) base_candidate else sc
-          strata_info[[sc]] <- list(
-            column = sc,
-            display = display_name,
-            levels = as.character(desired_levels)
-          )
-          if (nzchar(base_candidate) && base_candidate %in% names(baked_train)) {
-            strata_base_cols <- c(strata_base_cols, base_candidate)
-          }
-        }
-        strata_cols_present <- unique(strata_cols_present)
-        strata_base_cols <- unique(strata_base_cols)
-        if (length(strata_cols_present) == 0) {
-          warning("Unable to identify usable strata columns after preprocessing; skipping stratified Cox.")
-          next
-        }
-        strata_dummy_cols <- character(0)
-        if (length(strata_cols_present) > 0) {
-          for (sc in strata_cols_present) {
-            prefix_underscore <- paste0(sc, "_")
-            prefix_dot <- paste0(sc, ".")
-            matches <- names(baked_train)[startsWith(names(baked_train), prefix_underscore) |
-                                            startsWith(names(baked_train), prefix_dot)]
-            if (length(matches) > 0) {
-              strata_dummy_cols <- c(strata_dummy_cols, matches)
-            }
-          }
-          strata_dummy_cols <- unique(strata_dummy_cols)
-        }
-        predictor_cols <- setdiff(names(baked_train),
-                                  c(response_col, strata_cols_present, strata_dummy_cols,
-                                    strata_base_cols))
-        rhs_terms <- c(predictor_cols, paste0("strata(", strata_cols_present, ")"))
-        formula_rhs <- if (length(rhs_terms) == 0) "1" else paste(rhs_terms, collapse = " + ")
-        f <- as.formula(paste(response_col, "~", formula_rhs))
-        fit <- call_with_engine_params(
-          survival::coxph,
-          list(
-            formula = f,
-            data = baked_train,
-            ties = "efron"
-          ),
-          engine_args
-        )
-        spec <- create_native_spec("stratified_cox", engine, fit, rec_prep,
-                                   extras = list(strata_cols = strata_cols_present,
-                                                 strata_dummy_cols = strata_dummy_cols,
-                                                 strata_info = strata_info,
-                                                 strata_base_cols = strata_base_cols))
+        use_native_guarded <- TRUE
       } else if (algo == "time_varying_cox") {
         if (length(label_cols) != 3) {
           warning("time_varying_cox requires label = c(start, stop, status). Skipping.")
@@ -2241,15 +1936,6 @@ train_models <- function(train_data,
           stop("The 'survival' package is required for time-varying Cox. Please install it.")
         }
         apply_seed_defaults()
-        # Native-only model: warn if resampling was requested
-        if (prefer_parsnip) {
-          warning(
-            "Time-varying Cox uses native survival::coxph() which does not support ",
-            "tidymodels resampling. Preprocessing will be applied to full training data. ",
-            "Cross-validation metrics will not be available for this model.",
-            call. = FALSE
-          )
-        }
         prep_dat <- get_prepped_data()
         baked_train <- prep_dat$data
         rec_prep <- prep_dat$recipe
@@ -2268,7 +1954,7 @@ train_models <- function(train_data,
           stop("The 'survival' package is required for survreg. Please install it.")
         }
         apply_seed_defaults()
-        if (prefer_parsnip) {
+        if (prefer_parsnip && requireNamespace("censored", quietly = TRUE)) {
           # Use parsnip workflow - preprocessing handled per fold during resampling
           dist_val <- "weibull"
           if (!is.null(engine_args$dist)) {
@@ -2279,22 +1965,9 @@ train_models <- function(train_data,
             parsnip::set_mode("censored regression")
           spec <- do.call(parsnip::set_engine, c(list(survreg_spec, engine = engine), engine_args))
           spec_is_parsnip <- TRUE
+          engine_args_applied <- TRUE
         } else {
-          # Native fit - no resampling, so prepping on full data is valid
-          prep_dat <- get_prepped_data()
-          baked_train <- prep_dat$data
-          rec_prep <- prep_dat$recipe
-          fit <- call_with_engine_params(
-            survival::survreg,
-            list(
-              formula = as.formula(paste(response_col, "~ .")),
-              data = baked_train,
-              dist = "weibull"
-            ),
-            engine_args
-          )
-          spec <- create_native_spec("survreg", engine, fit, rec_prep,
-                                     extras = list(distribution = "weibull"))
+          use_native_guarded <- TRUE
         }
       } else if (algo == "parametric_surv") {
         if (!requireNamespace("flexsurv", quietly = TRUE)) {
@@ -2302,282 +1975,29 @@ train_models <- function(train_data,
           next
         }
         apply_seed_defaults()
-        # Native-only model: warn if resampling was requested
-        if (prefer_parsnip) {
-          warning(
-            "Parametric survival (flexsurv) does not have a tidymodels interface. ",
-            "Preprocessing will be applied to full training data. ",
-            "Cross-validation metrics will not be available for this model.",
-            call. = FALSE
-          )
-        }
-        prep_dat <- get_prepped_data()
-        baked_train <- prep_dat$data
-        rec_prep <- prep_dat$recipe
-        dist_arg <- engine_args$dist
-        if (!is.null(dist_arg)) {
-          engine_args$dist <- NULL
-        }
-        if (is.null(dist_arg)) {
-          dist_arg <- "weibull"
-        }
-        dist_arg <- as.character(dist_arg)[1]
-        dist_arg <- tolower(dist_arg)
-        dist_map <- c(
-          weibull = "weibull",
-          loglogistic = "llogis",
-          llogis = "llogis",
-          lognormal = "lognormal",
-          exponential = "exp",
-          exp = "exp"
-        )
-        label_map <- c(
-          weibull = "weibull",
-          loglogistic = "loglogistic",
-          llogis = "loglogistic",
-          lognormal = "lognormal",
-          exponential = "exponential",
-          exp = "exponential"
-        )
-        if (!(dist_arg %in% names(dist_map))) {
+        dist_check <- tolower(as.character(if (is.null(engine_args$dist)) "weibull" else engine_args$dist)[1])
+        if (!(dist_check %in% c("weibull", "loglogistic", "llogis", "lognormal", "exponential", "exp"))) {
           stop("Unsupported distribution for parametric_surv. Choose one of 'weibull', 'loglogistic', 'lognormal', or 'exponential'.")
         }
-        dist_flex <- dist_map[[dist_arg]]
-        dist_label <- label_map[[dist_arg]]
-        base_args <- list(
-          formula = as.formula(paste(response_col, "~ .")),
-          data = baked_train,
-          dist = dist_flex
-        )
-        fit <- fastml_fit_flexsurvreg(base_args, engine_args)
-        extras <- list(
-          distribution = dist_flex,
-          distribution_label = dist_label
-        )
-        if (!is.null(time_col) && time_col %in% names(train_data)) {
-          extras$train_times <- train_data[[time_col]]
-        }
-        if (!is.null(status_col) && status_col %in% names(train_data)) {
-          extras$train_status <- train_data[[status_col]]
-        }
-        extras$train_size <- nrow(baked_train)
-        spec <- create_native_spec(
-          "parametric_surv",
-          engine,
-          fit,
-          rec_prep,
-          extras = extras
-        )
+        use_native_guarded <- TRUE
       } else if (algo == "piecewise_exp") {
         if (!requireNamespace("flexsurv", quietly = TRUE)) {
           warning("Package 'flexsurv' not installed; skipping piecewise_exp.")
           next
         }
         apply_seed_defaults()
-        # Native-only model: warn if resampling was requested
-        if (prefer_parsnip) {
-          warning(
-            "Piecewise exponential (flexsurv) does not have a tidymodels interface. ",
-            "Preprocessing will be applied to full training data. ",
-            "Cross-validation metrics will not be available for this model.",
-            call. = FALSE
-          )
-        }
-
-        prep_dat <- get_prepped_data()
-        baked_train <- prep_dat$data
-        rec_prep <- prep_dat$recipe
-
-        breaks_val <- NULL
-        if ("breaks" %in% names(engine_args)) {
-          breaks_val <- engine_args$breaks
-          engine_args$breaks <- NULL
-        }
-        if ("cuts" %in% names(engine_args) && is.null(breaks_val)) {
-          breaks_val <- engine_args$cuts
-          engine_args$cuts <- NULL
-        }
-        if ("knots" %in% names(engine_args) && is.null(breaks_val)) {
-          breaks_val <- engine_args$knots
-          engine_args$knots <- NULL
-        }
-
-        breaks_val <- fastml_piecewise_normalize_breaks(breaks_val)
-        if (length(breaks_val) == 0) breaks_val <- NULL
-
-        if (is.null(breaks_val)) {
-          event_times <- NULL
-          if (!is.null(status_col) && status_col %in% names(train_data)) {
-            status_vals <- train_data[[status_col]]
-            if (!is.null(time_col) && time_col %in% names(train_data)) {
-              time_vals <- train_data[[time_col]]
-            } else {
-              time_vals <- NULL
-            }
-            if (!is.null(time_vals)) {
-              event_idx <- which(is.finite(status_vals) & status_vals == 1)
-              if (length(event_idx) > 0) {
-                event_times <- as.numeric(time_vals[event_idx])
-                event_times <- event_times[is.finite(event_times) & event_times > 0]
-              }
-            }
-          }
-          if (!is.null(event_times) && length(event_times) >= 2) {
-            quantiles <- stats::quantile(
-              event_times,
-              probs = c(1 / 3, 2 / 3),
-              names = FALSE,
-              type = 7
-            )
-            breaks_val <- fastml_piecewise_normalize_breaks(quantiles)
-          }
-        }
-
-        pw_spec <- fastml_piecewise_make_distribution(breaks_val)
-        base_args <- list(
-          formula = as.formula(paste(response_col, "~ .")),
-          data = baked_train,
-          dist = pw_spec$dlist,
-          dfns = pw_spec$dfns
-        )
-        if (length(pw_spec$aux) > 0) {
-          base_args$aux <- pw_spec$aux
-        }
-
-        fit <- fastml_fit_flexsurvreg(base_args, engine_args)
-
-        extras <- list(
-          distribution = "fastml_piecewise_exponential",
-          distribution_label = "piecewise exponential",
-          breaks = breaks_val
-        )
-        if (!is.null(time_col) && time_col %in% names(train_data)) {
-          extras$train_times <- train_data[[time_col]]
-        }
-        if (!is.null(status_col) && status_col %in% names(train_data)) {
-          extras$train_status <- train_data[[status_col]]
-        }
-
-        spec <- create_native_spec(
-          "piecewise_exp",
-          engine,
-          fit,
-          rec_prep,
-          extras = extras
-        )
-
-        # ensure extras are attached to top-level spec
-        if (inherits(spec, "fastml_native_survival")) {
-          spec$extras <- extras
-        }
-      }
-      else if (algo == "royston_parmar") {
+        use_native_guarded <- TRUE
+      } else if (algo == "royston_parmar") {
         if (!requireNamespace("rstpm2", quietly = TRUE)) {
           warning("Package 'rstpm2' not installed; skipping royston_parmar.")
           next
-        }
-        apply_seed_defaults()
-        # Native-only model: warn if resampling was requested
-        if (prefer_parsnip) {
-          warning(
-            "Royston-Parmar (rstpm2) does not have a tidymodels interface. ",
-            "Preprocessing will be applied to full training data. ",
-            "Cross-validation metrics will not be available for this model.",
-            call. = FALSE
-          )
-        }
-        prep_dat <- get_prepped_data()
-        baked_train <- as.data.frame(prep_dat$data)
-        rec_prep <- prep_dat$recipe
-        rp_train <- baked_train
-        if (!(response_col %in% names(rp_train)) && response_col %in% names(train_data)) {
-          rp_train[[response_col]] <- train_data[[response_col]]
         }
         if (length(label_cols) < 2) {
           warning("royston_parmar requires time and status columns; skipping.")
           next
         }
-        for (lc in label_cols) {
-          if (lc %in% names(train_data)) {
-            rp_train[[lc]] <- train_data[[lc]]
-          }
-        }
-        predictor_cols <- setdiff(names(rp_train), c(response_col, label_cols))
-        predictor_terms <- if (length(predictor_cols) == 0) {
-          "1"
-        } else {
-          paste(paste0("`", predictor_cols, "`"), collapse = " + ")
-        }
-        label_terms <- paste0("`", label_cols, "`")
-        surv_lhs <- if (length(label_cols) == 3) {
-          paste0("survival::Surv(", paste(label_terms, collapse = ", "), ")")
-        } else {
-          paste0("survival::Surv(", paste(label_terms[1:2], collapse = ", "), ")")
-        }
-        rp_formula <- as.formula(paste(surv_lhs, "~", predictor_terms))
-        # rstpm2::stpm2() resolves an internal helper (gsm) from the search
-        # path rather than from its own namespace, so a namespaced call fails
-        # unless the package is attached. withr::with_package() attaches it for
-        # the duration of the fit and restores the previous state afterwards,
-        # leaving the search path unchanged whether or not the caller already
-        # had rstpm2 attached.
-        fit <- tryCatch(
-          withr::with_package("rstpm2", {
-            stpm2_fn <- get("stpm2", envir = asNamespace("rstpm2"))
-            base_args <- list(
-              formula = rp_formula,
-              data = rp_train,
-              df = 3,
-              penalised = FALSE
-            )
-            call_with_engine_params(
-              stpm2_fn,
-              base_args,
-              engine_args
-            )
-          }),
-          error = function(e) e
-        )
-        if (inherits(fit, "error")) {
-          failed_models[[length(failed_models) + 1]] <- list(
-            algorithm = algo,
-            engine = engine,
-            reason = conditionMessage(fit)
-          )
-          warning(sprintf("royston_parmar training failed: %s", conditionMessage(fit)))
-          next
-        }
-        if (!inherits(fit, c("stpm2", "pstpm2"))) {
-          warning("rstpm2::stpm2 did not return an 'stpm2' compatible object; skipping royston_parmar.")
-          next
-        }
-        loglik_val <- tryCatch({
-          val <- stats::logLik(fit)
-          if (length(val) > 0) as.numeric(val)[1] else NA_real_
-        }, error = function(e) NA_real_)
-        if (!is.finite(loglik_val)) {
-          loglik_val <- tryCatch({
-            val <- stats::logLik(fit)
-            if (length(val) > 0) as.numeric(val)[1] else NA_real_
-          }, error = function(e) NA_real_)
-        }
-        safe_stat_val <- function(expr) {
-          val <- tryCatch(expr, error = function(e) NA_real_)
-          if (length(val) == 0) {
-            return(NA_real_)
-          }
-          as.numeric(val[1])
-        }
-        loglik_val <- safe_stat_val(stats::logLik(fit))
-        aic_val <- safe_stat_val(stats::AIC(fit))
-        bic_val <- safe_stat_val(stats::BIC(fit))
-        spec <- create_native_spec("royston_parmar", engine, fit, rec_prep,
-                                   extras = list(
-                                     spline_df = 3,
-                                     loglik = loglik_val,
-                                     aic = aic_val,
-                                     bic = bic_val
-                                   ))
+        apply_seed_defaults()
+        use_native_guarded <- TRUE
       } else if (algo == "aft") {
         warning("Survival 'aft' requires censored survival model specs not available in your setup. Skipping.")
         next
@@ -2586,8 +2006,8 @@ train_models <- function(train_data,
       }
 
       # Apply engine-level arguments to parsnip specs and avoid passing them via fit(...),
-      # which would otherwise error in workflows.
-      if (spec_is_parsnip && length(engine_args) > 0) {
+      # which would otherwise error in workflows. Skip if the branch already called set_engine().
+      if (spec_is_parsnip && !engine_args_applied && length(engine_args) > 0) {
         spec <- do.call(parsnip::set_engine, c(list(spec, engine = engine), engine_args))
       }
 
@@ -2595,26 +2015,328 @@ train_models <- function(train_data,
         fit_engine_args <- if (spec_is_parsnip) list() else engine_args
       }
 
-      if (!is.null(resamples) && inherits(spec, "fastml_native_survival")) {
-        stop(
-          paste(
-            "Guarded resampling for survival models is not yet implemented for native engines.",
-            "Please supply parsnip-compatible specifications or disable resampling."
-          )
-        )
-      }
+      if (isTRUE(use_native_guarded)) {
+        # Guarded fold-local resampling & final fit for native survival engines.
+        # In every resampling split, the recipe is prepped exclusively on
+        # analysis(split), the native survival model is fitted on analysis(split),
+        # and evaluation runs on assessment(split).
+        lookup_native_user_params <- function() {
+          if (is.null(tune_params) || !is.list(tune_params)) return(NULL)
+          cand_algos <- if (algo %in% c("xgboost", "xgboost_aft")) c("xgboost_aft", "xgboost") else algo
+          cand_engs <- if (algo %in% c("xgboost", "xgboost_aft")) unique(c(engine, "aft", "xgboost")) else engine
+          for (ca in cand_algos) {
+            if (!is.null(tune_params[[ca]]) && is.list(tune_params[[ca]])) {
+              for (ce in cand_engs) {
+                if (!is.null(tune_params[[ca]][[ce]])) {
+                  return(tune_params[[ca]][[ce]])
+                }
+              }
+            }
+          }
+          NULL
+        }
+        user_params_native <- lookup_native_user_params()
 
-      if (inherits(spec, "fastml_native_survival")) {
-        # Announce the execution path: which of the two survival paths a method
-        # takes is method- and configuration-dependent, so a user expecting
-        # workflow-based fitting should be told when a native engine is used.
-        if (verbose) {
+        make_native_fit_fn <- function(param_override = NULL) {
+          force(param_override)
+          function(fold_data, fold_seed) {
+            fastml_fit_native_survival(
+              algo = algo,
+              engine = engine,
+              recipe = recipe,
+              data = fold_data,
+              response_col = response_col,
+              label_cols = label_cols,
+              time_col = time_col,
+              status_col = status_col,
+              start_col = start_col,
+              strata_cols = native_strata_cols,
+              engine_args = engine_args,
+              seed = fold_seed,
+              engine_threads = engine_threads_val,
+              label = label,
+              tune_override = param_override
+            )
+          }
+        }
+
+        res_summary_best <- NULL
+        best_native_params <- NULL
+        is_leakage_error <- function(err) {
+          msg <- conditionMessage(err)
+          grepl("Detected preprocessing on the full training set|Guarded resampling requires", msg)
+        }
+        native_failed <- FALSE
+
+        if (!is.null(resamples)) {
+          if (verbose) {
+            message(sprintf(
+              "Algorithm '%s' is fitted through its native engine using guarded fold-local resampling.",
+              algo
+            ))
+          }
+
+          lower_is_better_native <- metric %in% c("rmse", "mae", "ibs", "logloss", "mse", "brier_score", "ece") ||
+            grepl("brier", metric, fixed = TRUE)
+
+          can_tune_native <- (algo %in% c("xgboost", "xgboost_aft")) &&
+            !is.null(user_params_native) && length(user_params_native) > 0L &&
+            !identical(tuning_strategy, "none")
+
+          if (!is.null(user_params_native) && length(user_params_native) > 0L &&
+              !(algo %in% c("xgboost", "xgboost_aft"))) {
+            warning(
+              sprintf(
+                paste(
+                  "'%s' (%s) exposes no tunable parameters, so the 'tune_params'",
+                  "entry supplied for it was not used. The model is fitted at its",
+                  "fixed defaults."
+                ),
+                algo, engine
+              ),
+              call. = FALSE
+            )
+          }
+
+          if (can_tune_native) {
+            native_grid <- expand.grid(user_params_native, stringsAsFactors = FALSE)
+            if (is.null(tuning_grids[[algo]])) tuning_grids[[algo]] <- list()
+            grid_param_rows <- lapply(names(user_params_native), function(pnm) {
+              vals <- user_params_native[[pnm]]
+              txt <- paste(
+                vapply(vals, function(v) {
+                  if (is.numeric(v)) format(signif(v, 6), trim = TRUE) else as.character(v)
+                }, character(1)),
+                collapse = ", "
+              )
+              data.frame(
+                parameter = pnm,
+                source = "user",
+                values = txt,
+                stringsAsFactors = FALSE
+              )
+            })
+            grid_params_df <- do.call(rbind, grid_param_rows)
+            rownames(grid_params_df) <- NULL
+            tuning_grids[[algo]][[engine]] <- list(
+              strategy = "grid",
+              parameters = grid_params_df
+            )
+
+            for (g in seq_len(nrow(native_grid))) {
+              cand_override <- as.list(native_grid[g, , drop = FALSE])
+              attr(cand_override, "out.attrs") <- NULL
+              res_summary <- tryCatch(
+                fastml_guarded_resample_fit(
+                  workflow_spec = NULL,
+                  resamples = if (!is.null(resample_plan)) resample_plan else resamples,
+                  original_train_rows = nrow(train_data),
+                  task = task,
+                  label = label,
+                  metric = metric,
+                  event_class = event_class,
+                  class_threshold = class_threshold,
+                  engine = engine,
+                  start_col = start_col,
+                  time_col = time_col,
+                  status_col = status_col,
+                  eval_times = eval_times,
+                  at_risk_threshold = at_risk_threshold,
+                  survival_metric_convention = survival_metric_convention,
+                  engine_args = list(),
+                  seed = seed,
+                  summaryFunction = summaryFunction,
+                  multiclass_auc = multiclass_auc,
+                  store_fold_models = FALSE,
+                  fit_fn = make_native_fit_fn(cand_override)
+                ),
+                error = function(e) {
+                  if (is_leakage_error(e)) stop(e)
+                  warning(
+                    sprintf(
+                      "Tuning candidate %d failed for '%s' (%s): %s",
+                      g, algo, engine, conditionMessage(e)
+                    ),
+                    call. = FALSE
+                  )
+                  NULL
+                }
+              )
+              if (is.null(res_summary) || is.null(res_summary$aggregated)) {
+                next
+              }
+              res_summary <- fastml_attach_fold_sizes(
+                res_summary,
+                if (!is.null(resample_plan)) resample_plan else resamples,
+                task
+              )
+              score <- res_summary$aggregated %>%
+                dplyr::filter(.data$.metric == metric) %>%
+                dplyr::pull(.data$.estimate)
+              score <- if (length(score) > 0) score[1] else NA_real_
+              if (is.null(res_summary_best) && is.finite(score)) {
+                res_summary_best <- res_summary
+                best_native_params <- cand_override
+              } else if (is.finite(score)) {
+                best_score <- res_summary_best$aggregated %>%
+                  dplyr::filter(.data$.metric == metric) %>%
+                  dplyr::pull(.data$.estimate)
+                best_score <- if (length(best_score) > 0) best_score[1] else NA_real_
+                choose_new <- if (!is.finite(best_score)) TRUE else {
+                  if (lower_is_better_native) score < best_score else score > best_score
+                }
+                if (choose_new) {
+                  res_summary_best <- res_summary
+                  best_native_params <- cand_override
+                }
+              }
+            }
+            # When store_fold_models = TRUE, re-evaluate the winning candidate
+            # so its fold models are retained without bloating memory during grid search.
+            if (isTRUE(store_fold_models) && !is.null(best_native_params)) {
+              res_with_models <- tryCatch(
+                fastml_guarded_resample_fit(
+                  workflow_spec = NULL,
+                  resamples = if (!is.null(resample_plan)) resample_plan else resamples,
+                  original_train_rows = nrow(train_data),
+                  task = task,
+                  label = label,
+                  metric = metric,
+                  event_class = event_class,
+                  class_threshold = class_threshold,
+                  engine = engine,
+                  start_col = start_col,
+                  time_col = time_col,
+                  status_col = status_col,
+                  eval_times = eval_times,
+                  at_risk_threshold = at_risk_threshold,
+                  survival_metric_convention = survival_metric_convention,
+                  engine_args = list(),
+                  seed = seed,
+                  summaryFunction = summaryFunction,
+                  multiclass_auc = multiclass_auc,
+                  store_fold_models = TRUE,
+                  fit_fn = make_native_fit_fn(best_native_params)
+                ),
+                error = function(e) {
+                  if (is_leakage_error(e)) stop(e)
+                  NULL
+                }
+              )
+              if (!is.null(res_with_models)) {
+                res_summary_best <- fastml_attach_fold_sizes(
+                  res_with_models,
+                  if (!is.null(resample_plan)) resample_plan else resamples,
+                  task
+                )
+              }
+            }
+          } else {
+            res_try <- tryCatch(
+              fastml_guarded_resample_fit(
+                workflow_spec = NULL,
+                resamples = if (!is.null(resample_plan)) resample_plan else resamples,
+                original_train_rows = nrow(train_data),
+                task = task,
+                label = label,
+                metric = metric,
+                event_class = event_class,
+                class_threshold = class_threshold,
+                engine = engine,
+                start_col = start_col,
+                time_col = time_col,
+                status_col = status_col,
+                eval_times = eval_times,
+                at_risk_threshold = at_risk_threshold,
+                survival_metric_convention = survival_metric_convention,
+                engine_args = list(),
+                seed = seed,
+                summaryFunction = summaryFunction,
+                multiclass_auc = multiclass_auc,
+                store_fold_models = store_fold_models,
+                fit_fn = make_native_fit_fn(NULL)
+              ),
+              error = function(e) {
+                if (is_leakage_error(e)) stop(e)
+                e
+              }
+            )
+            if (inherits(res_try, "error")) {
+              failed_models[[length(failed_models) + 1]] <- list(
+                algorithm = algo,
+                engine = engine,
+                reason = conditionMessage(res_try)
+              )
+              warning(
+                sprintf(
+                  "Guarded resampling failed for '%s' (%s): %s",
+                  algo, engine, conditionMessage(res_try)
+                ),
+                call. = FALSE
+              )
+              native_failed <- TRUE
+            } else {
+              res_summary_best <- fastml_attach_fold_sizes(
+                res_try,
+                if (!is.null(resample_plan)) resample_plan else resamples,
+                task
+              )
+            }
+          }
+
+          if (native_failed) {
+            next
+          }
+
+          if (!is.null(res_summary_best)) {
+            if (is.null(resampling_summaries[[algo]])) {
+              resampling_summaries[[algo]] <- list()
+            }
+            resampling_summaries[[algo]][[engine]] <- res_summary_best
+          }
+        } else if (verbose) {
           message(sprintf(
             paste0(
-              "Algorithm '%s' is fitted through its native engine rather than a ",
-              "parsnip workflow; preprocessing is applied once via the fitted ",
-              "recipe rather than re-estimated per resample."
+              "Algorithm '%s' is fitted through its native engine (no resampling requested)."
             ),
+            algo
+          ))
+        }
+
+        final_native <- tryCatch(
+          fastml_with_seed(seed, function() {
+            make_native_fit_fn(best_native_params)(train_data, seed)
+          }),
+          error = function(e) e
+        )
+        if (inherits(final_native, "error")) {
+          if (is_leakage_error(final_native)) {
+            stop(final_native)
+          }
+          failed_models[[length(failed_models) + 1]] <- list(
+            algorithm = algo,
+            engine = engine,
+            reason = conditionMessage(final_native)
+          )
+          warning(
+            sprintf("%s (%s) training failed: %s", algo, engine, conditionMessage(final_native)),
+            call. = FALSE
+          )
+          next
+        }
+        models[[algo]] <- final_native
+      } else if (inherits(spec, "fastml_native_survival")) {
+        if (!is.null(resamples)) {
+          stop(
+            paste(
+              "Guarded resampling for survival models is not supported for", algo, "."
+            ),
+            call. = FALSE
+          )
+        }
+        if (verbose) {
+          message(sprintf(
+            "Algorithm '%s' is fitted through its native engine (no resampling requested).",
             algo
           ))
         }
@@ -2638,11 +2360,12 @@ train_models <- function(train_data,
         }
         defaults <- NULL
         if (use_default_tuning) {
-          defaults <- get_default_tune_params(
+          defaults <- get_tuning_params_for_complexity(
             algo,
             train_data,
             label,
-            engine
+            engine,
+            complexity = tuning_complexity
           )
         }
         engine_tune_params <- if (is.null(defaults)) list() else defaults
@@ -3026,7 +2749,8 @@ train_models <- function(train_data,
       group_cols = group_cols,
       v = folds,
       strata = if (task == "classification") label else NULL,
-      repeats = repeats_arg
+      repeats = repeats_arg,
+      warn_on_unstratified = FALSE
     )
     resample_plan <- fastml_new_resample_plan(
       splits = resamples_obj,
@@ -3236,8 +2960,9 @@ train_models <- function(train_data,
         try_update(param_obj, param_value)
       }, error = function(e) {
         # If update fails, expand the allowed range to include the new value.
-        current_lb <- attr(param_obj, "range")$lower
-        current_ub <- attr(param_obj, "range")$upper
+        rng <- param_obj$range
+        current_lb <- if (is.list(rng)) rng$lower else NULL
+        current_ub <- if (is.list(rng)) rng$upper else NULL
 
         # Ensure new value(s) are numeric and on the parameter's own scale
         scaled_value <- if (map_scale) fastml_to_param_scale(param_obj, param_value) else param_value
@@ -3361,6 +3086,20 @@ train_models <- function(train_data,
   } else if (n_class > 2 && "logistic_reg" %in% algorithms) {
     algorithms[algorithms == "logistic_reg"] <- "multinom_reg"
     algorithms <- algorithms[!duplicated(algorithms)]
+    if (!is.null(algorithm_engines) &&
+        !is.null(algorithm_engines[["logistic_reg"]]) &&
+        is.null(algorithm_engines[["multinom_reg"]])) {
+      allowed_multinom_engines <- c("nnet", "brulee", "glmnet", "h2o", "keras", "spark")
+      cand_eng <- intersect(as.character(algorithm_engines[["logistic_reg"]]), allowed_multinom_engines)
+      if (length(cand_eng) > 0L) {
+        algorithm_engines[["multinom_reg"]] <- cand_eng
+      }
+    }
+    if (!is.null(tune_params) &&
+        !is.null(tune_params[["logistic_reg"]]) &&
+        is.null(tune_params[["multinom_reg"]])) {
+      tune_params[["multinom_reg"]] <- tune_params[["logistic_reg"]]
+    }
     if (!is.null(engine_params[["logistic_reg"]]) &&
         is.null(engine_params[["multinom_reg"]])) {
       engine_params[["multinom_reg"]] <- engine_params[["logistic_reg"]]
@@ -3387,11 +3126,12 @@ train_models <- function(train_data,
 
       # Get default parameters for this engine
       if (use_default_tuning) {
-        defaults <- get_default_tune_params(
+        defaults <- get_tuning_params_for_complexity(
           algo,
           train_data,
           label,
-          engine
+          engine,
+          complexity = tuning_complexity
         )
       } else {
         defaults <- get_default_params(
@@ -3489,7 +3229,9 @@ train_models <- function(train_data,
             grid_levels_model <- fastml_grid_levels(tune_params_model, engine_tune_params, grid_levels)
           }
 
-          if (nrow(tune_params_model) > 0 && tuning_strategy == "grid" && !adaptive) {
+          has_user_grid <- length(attr(engine_tune_params, "fastml_user_supplied")) > 0L
+          if (nrow(tune_params_model) > 0 &&
+              ((tuning_strategy == "grid" && !adaptive) || (adaptive && has_user_grid))) {
             tune_grid_values <- grid_regular(tune_params_model, levels = grid_levels_model)
           }
           # Record the grid that will actually be searched, so that the
@@ -3569,7 +3311,7 @@ train_models <- function(train_data,
             allow_par <- FALSE
           }
 
-          else if(engine == "LiblineaR"){
+          else if (engine == "LiblineaR" && identical(algo, "svm_linear")) {
 
             my_metrics <- fastml_build_metric_set(list(
               accuracy  = accuracy_metric,
@@ -3636,7 +3378,8 @@ train_models <- function(train_data,
             update_params_fn = update_params,
             multiclass_auc = multiclass_auc,
             survival_metric_convention = survival_metric_convention,
-            grid_levels = grid_levels
+            grid_levels = grid_levels,
+            summaryFunction = summaryFunction
           )
 
           model <- nested_fit$final_model

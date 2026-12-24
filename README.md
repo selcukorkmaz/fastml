@@ -151,10 +151,9 @@ fastml auto-detects the task type based on the target variable:
 | `cox_ph` | survival |
 | `penalized_cox` | glmnet |
 | `stratified_cox` | survival |
-| `time_varying_cox` | survival |
 | `survreg` | survival |
-| `rand_forest` | aorsf / ranger |
-| `xgboost` / `xgboost_aft` | xgboost |
+| `rand_forest` / `rand_forest_survival` | aorsf / ranger |
+| `xgboost` / `xgboost_aft` | aft |
 | `parametric_surv` | flexsurv |
 | `piecewise_exp` | flexsurv |
 | `royston_parmar` | rstpm2 |
@@ -166,7 +165,7 @@ fit <- fastml(
   data = df,
   label = "target",
   resampling_method = "cv",  # default
-  cv_folds = 10
+  folds = 10
 )
 ```
 
@@ -218,9 +217,9 @@ fastml isolates preprocessing inside the resampling loop to prevent leakage:
 fit <- fastml(
   data = df,
   label = "target",
-  impute_method = "knnImpute",   # medianImpute, bagImpute, remove, error
-  scale = c("center", "scale"),
-  balance = "upsample"           # downsample, or none (default)
+  impute_method = "knnImpute",            # medianImpute, bagImpute, remove, error
+  scaling_methods = c("center", "scale"),
+  balance_method = "upsample"             # downsample, or none (default)
 )
 ```
 
@@ -317,10 +316,25 @@ fit <- fastml(
 
 ```r
 # Save
-save.fastml(fit, path = "my_model.rds")
+save.fastml(fit, filepath = "my_model.rds")
 
 # Load
 fit <- load_model("my_model.rds")
+```
+
+## Inspection, Calibration & Model Comparison
+
+```r
+# Concise overview
+print(fit)
+
+# Tidy metrics and predictions
+collect_metrics(fit, source = "cv")
+collect_predictions(fit, source = "oof")
+
+# Paired Nadeau-Bengio model comparison across shared folds
+cmp <- compare_models(fit)
+plot(cmp)
 ```
 
 ## Survival Analysis
@@ -332,17 +346,18 @@ data(lung)
 fit_surv <- fastml(
   data = lung,
   label = c("time", "status"),
-  algorithms = c("cox_ph", "rand_forest"),
+  algorithms = c("cox_ph", "xgboost_aft"),
+  resampling_method = "cv",
+  folds = 5,
+  impute_method = "medianImpute",
   eval_times = c(180, 365, 730)
 )
 
 summary(fit_surv)
 
-# Predict survival probabilities
-predict_survival(fit_surv, newdata = lung[1:5, ], eval_times = c(365, 730))
-
-# Predict risk scores
-predict_risk(fit_surv, newdata = lung[1:5, ])
+# Predict survival probabilities and risk scores on new predictors
+predict(fit_surv, newdata = lung[1:5, ], type = "survival", eval_time = c(365, 730))
+predict(fit_surv, newdata = lung[1:5, ], type = "risk")
 ```
 
 ## Advanced Options
@@ -355,11 +370,11 @@ fit <- fastml(
   # Algorithms and engines
   algorithms = c("rand_forest", "xgboost"),
   algorithm_engines = list(rand_forest = "ranger", xgboost = "xgboost"),
-  engine_params = list(xgboost = list(nthread = 4)),
+  engine_params = list(xgboost = list(xgboost = list(nthread = 4))),
 
   # Resampling
   resampling_method = "cv",
-  cv_folds = 10,
+  folds = 10,
   store_fold_models = TRUE,
 
   # Tuning
@@ -368,7 +383,8 @@ fit <- fastml(
   tuning_iterations = 30,
 
   # Classification-specific
-  class_threshold = "auto",          # auto-tune threshold
+  calibrate_probs = "platt",         # OOF Platt or isotonic calibration
+  class_threshold = "auto",          # OOF threshold tuning
   multiclass_auc = "macro_weighted", # prevalence-weighted AUC
 
   # Bootstrap confidence intervals

@@ -39,7 +39,17 @@ fastml_build_dalex_explainers <- function(prep, classification_output = c("prob"
   }
 
   classification_output <- match.arg(classification_output)
-  model_info <- if (prep$task == "classification") list(type = "classification") else list(type = "regression")
+  is_multiclass <- identical(prep$task, "classification") && (
+    (!is.null(prep$label_levels) && length(unique(prep$label_levels)) > 2L) ||
+      (!is.null(prep$y_raw) && length(unique(as.character(prep$y_raw[!is.na(prep$y_raw)]))) > 2L)
+  )
+  model_info <- if (is_multiclass) {
+    list(type = "multiclass")
+  } else if (prep$task == "classification") {
+    list(type = "classification")
+  } else {
+    list(type = "regression")
+  }
 
   normalize_class_name <- function(x) {
     tolower(trimws(as.character(x)))
@@ -221,8 +231,15 @@ fastml_build_dalex_explainers <- function(prep, classification_output = c("prob"
       chosen_class <- NULL
 
       if (length(pos_candidates)) {
+        allow_case_fold <- !anyDuplicated(normalize_class_name(prob_cols))
         for (cand in pos_candidates) {
-          idx <- match(normalize_class_name(cand), normalize_class_name(prob_cols))
+          idx <- match(cand, prob_cols)
+          if (is.na(idx)) {
+            idx <- match(make.names(cand), prob_cols)
+          }
+          if (is.na(idx) && allow_case_fold) {
+            idx <- match(normalize_class_name(cand), normalize_class_name(prob_cols))
+          }
           if (!is.na(idx)) {
             match_idx <- idx
             chosen_class <- prob_cols[idx]
@@ -244,7 +261,10 @@ fastml_build_dalex_explainers <- function(prep, classification_output = c("prob"
 
       if (!warned_missing_prob &&
           length(pos_candidates) &&
-          all(is.na(match(normalize_class_name(pos_candidates), normalize_class_name(prob_cols))))) {
+          all(is.na(match(pos_candidates, prob_cols))) &&
+          all(is.na(match(make.names(pos_candidates), prob_cols))) &&
+          (!anyDuplicated(normalize_class_name(prob_cols)) &&
+             all(is.na(match(normalize_class_name(pos_candidates), normalize_class_name(prob_cols)))))) {
         warning(
           "Positive class '", pos_candidates[[1]], "' not found in predicted probabilities; using '",
           chosen_class, "' instead."
@@ -290,21 +310,39 @@ fastml_build_dalex_explainers <- function(prep, classification_output = c("prob"
     } else if (prep$task == "classification") {
       if (is.factor(y_target) || is.character(y_target) || is.logical(y_target)) {
         y_chr <- as.character(y_target)
-        pos_for_y <- NULL
-        if (!is.null(pos_class) && any(normalize_class_name(y_chr) == normalize_class_name(pos_class))) {
-          pos_for_y <- pos_class
-        } else if (!is.null(prep$label_levels) && length(prep$label_levels) == 2) {
-          if (!is.null(prep$event_class) && prep$event_class == "first") {
-            pos_for_y <- prep$label_levels[1]
-          } else {
-            pos_for_y <- prep$label_levels[2]
-          }
-        }
-
-        if (!is.null(pos_for_y)) {
-          y_target <- as.numeric(normalize_class_name(y_chr) == normalize_class_name(pos_for_y))
+        class_levels_y <- if (!is.null(prep$label_levels) && length(prep$label_levels) > 0L) {
+          prep$label_levels
         } else {
-          y_target <- as.numeric(as.factor(y_chr)) - 1
+          unique(y_chr[!is.na(y_chr)])
+        }
+        if (length(unique(class_levels_y)) > 2L) {
+          # Multiclass: keep class labels aligned with probability matrix columns
+          # so all classes contribute to multiclass cross-entropy loss.
+          y_target <- factor(y_chr, levels = class_levels_y)
+        } else {
+          pos_for_y <- NULL
+          if (!is.null(pos_class) && any(y_chr == pos_class, na.rm = TRUE)) {
+            pos_for_y <- pos_class
+          } else if (!is.null(pos_class) && !anyDuplicated(normalize_class_name(class_levels_y)) &&
+                     any(normalize_class_name(y_chr) == normalize_class_name(pos_class), na.rm = TRUE)) {
+            pos_for_y <- pos_class
+          } else if (length(class_levels_y) == 2L) {
+            if (!is.null(prep$event_class) && prep$event_class == "second") {
+              pos_for_y <- class_levels_y[2]
+            } else {
+              pos_for_y <- class_levels_y[1]
+            }
+          }
+
+          if (!is.null(pos_for_y)) {
+            if (any(y_chr == pos_for_y, na.rm = TRUE)) {
+              y_target <- as.numeric(y_chr == pos_for_y)
+            } else {
+              y_target <- as.numeric(normalize_class_name(y_chr) == normalize_class_name(pos_for_y))
+            }
+          } else {
+            y_target <- as.numeric(as.factor(y_chr)) - 1
+          }
         }
       }
     } else {
@@ -572,7 +610,14 @@ explain_dalex_internal <- function(explainers,
       }
     }
 
-    p_vi <- build_vi_plot(vi) + ggplot2::labs(y = "Mean Cross Entropy Loss")
+    vi_y_label <- if (identical(prep$task, "classification")) {
+      "Mean Cross Entropy Loss"
+    } else if (identical(prep$task, "regression")) {
+      "Root Mean Square Error (RMSE)"
+    } else {
+      "Loss"
+    }
+    p_vi <- build_vi_plot(vi) + ggplot2::labs(y = vi_y_label)
     p_vi <- fix_boxplot_linewidth(p_vi)
 
     vi_df <- if (is.list(vi) && !inherits(vi, "data.frame")) {
@@ -615,10 +660,10 @@ explain_dalex_internal <- function(explainers,
     if (!is.null(features)) {
       cat("\n=== DALEX Model Profiles (Partial Dependence) ===\n")
       if (length(explainers) == 1) {
-        mp <- DALEX::model_profile(explainer, variables = features, N = grid_size)
+        mp <- DALEX::model_profile(explainer, variables = features, grid_points = grid_size)
       } else {
         mp <- lapply(explainer_list, function(expl) {
-          DALEX::model_profile(expl, variables = features, N = grid_size)
+          DALEX::model_profile(expl, variables = features, grid_points = grid_size)
         })
         names(mp) <- model_names
       }

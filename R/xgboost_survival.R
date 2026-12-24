@@ -250,10 +250,12 @@ fastml_xgb_survival_matrix_cox <- function(fit_obj, lp_vec, times) {
   mat[mat < 0] <- 0
   mat[mat > 1] <- 1
   if (ncol(mat) > 1) {
-    mat <- t(apply(mat, 1, function(row) {
-      row <- cummin(pmin(pmax(row, 0), 1))
-      row
+    ord <- order(times)
+    mat_ord <- mat[, ord, drop = FALSE]
+    mat_ord <- t(apply(mat_ord, 1, function(row) {
+      cummin(pmin(pmax(row, 0), 1))
     }))
+    mat[, ord] <- mat_ord
   }
   mat
 }
@@ -281,7 +283,7 @@ fastml_aft_survival_prob <- function(times, mu_vec, dist, scale) {
   }
   scale <- ifelse(is.finite(scale) && scale > 0, scale, 1)
   times <- as.numeric(times)
-  times[times <= 0 | !is.finite(times)] <- NA_real_
+  times[times < 0 | !is.finite(times)] <- NA_real_
   if (length(mu_vec) == 0) {
     return(matrix(numeric(), nrow = 0, ncol = length(times)))
   }
@@ -289,13 +291,17 @@ fastml_aft_survival_prob <- function(times, mu_vec, dist, scale) {
   dist <- tolower(dist)
   for (j in seq_along(times)) {
     tval <- times[j]
-    if (!is.finite(tval) || tval <= 0) {
+    if (!is.finite(tval)) {
+      next
+    }
+    if (tval == 0) {
+      mat[, j] <- 1
       next
     }
     z <- (log(tval) - mu_vec) / scale
     surv <- switch(dist,
                    "logistic" = 1 / (1 + exp(z)),
-                   "extreme" = 1 - exp(-exp(-z)),
+                   "extreme" = exp(-exp(z)),
                    "normal" = 1 - stats::pnorm(z),
                    1 - stats::pnorm(z))
     surv[!is.finite(surv)] <- NA_real_
@@ -304,7 +310,10 @@ fastml_aft_survival_prob <- function(times, mu_vec, dist, scale) {
   mat[mat < 0] <- 0
   mat[mat > 1] <- 1
   if (ncol(mat) > 1) {
-    mat <- t(apply(mat, 1, function(row) cummin(pmin(pmax(row, 0), 1))))
+    ord <- order(times)
+    mat_ord <- mat[, ord, drop = FALSE]
+    mat_ord <- t(apply(mat_ord, 1, function(row) cummin(pmin(pmax(row, 0), 1))))
+    mat[, ord] <- mat_ord
   }
   mat
 }
@@ -341,7 +350,7 @@ fastml_aft_quantile_times <- function(probs, mu_vec, dist, scale) {
   k <- length(probs)
   z_vals <- switch(tolower(dist),
                    "logistic" = log(probs / (1 - probs)),
-                   "extreme" = -log(-log(probs)),
+                   "extreme" = log(-log(1 - probs)),
                    "normal" = stats::qnorm(probs),
                    stats::qnorm(probs))
   z_vals[!is.finite(z_vals)] <- NA_real_
@@ -429,10 +438,13 @@ fastml_aft_survival_from_quantiles <- function(times, quantile_mat, probs) {
   res[res < 0] <- 0
   res[res > 1] <- 1
   if (ncol(res) > 1) {
-    res <- t(apply(res, 1, function(row) {
+    ord <- order(times)
+    res_ord <- res[, ord, drop = FALSE]
+    res_ord <- t(apply(res_ord, 1, function(row) {
       row[!is.finite(row)] <- NA_real_
       cummin(pmin(pmax(row, 0), 1))
     }))
+    res[, ord] <- res_ord
   }
   res
 }
@@ -477,11 +489,11 @@ fastml_xgb_aft_predict <- function(fit_obj, predictors, eval_times = NULL, quant
   quantile_mat <- fastml_aft_quantile_times(quantile_probs, mu_vec, dist, scale)
   surv_mat <- NULL
   if (!is.null(eval_times)) {
-    surv_mat <- fastml_aft_survival_from_quantiles(eval_times, quantile_mat, quantile_probs)
+    surv_mat <- fastml_aft_survival_prob(eval_times, mu_vec, dist, scale)
     invalid_surv <- is.null(surv_mat) || ncol(surv_mat) != length(eval_times) ||
       !any(is.finite(surv_mat))
     if (invalid_surv) {
-      surv_mat <- fastml_aft_survival_prob(eval_times, mu_vec, dist, scale)
+      surv_mat <- fastml_aft_survival_from_quantiles(eval_times, quantile_mat, quantile_probs)
     }
   }
   list(mu = mu_vec, quantiles = quantile_mat, probs = quantile_probs, surv = surv_mat)
@@ -522,11 +534,14 @@ predict_risk.fastml_native_survival <- function(fit, newdata, ...) {
   predictors <- fastml_prepare_native_survival_predictors(fit, baked, newdata)
   if (inherits(fit$fit, "coxph")) {
     res <- tryCatch(stats::predict(fit$fit, newdata = predictors, type = "lp"), error = function(e) NULL)
+    if (is.null(res)) return(NULL)
     return(as.numeric(res))
   }
   if (inherits(fit$fit, "survreg")) {
+    # survreg models log-time (AFT), so negate lp so higher values indicate greater risk
     res <- tryCatch(stats::predict(fit$fit, newdata = predictors, type = "lp"), error = function(e) NULL)
-    return(as.numeric(res))
+    if (is.null(res)) return(NULL)
+    return(as.numeric(-res))
   }
   if (inherits(fit$fit, "flexsurvreg")) {
     default_time <- NA_real_
@@ -617,14 +632,15 @@ predict_risk.fastml_native_survival <- function(fit, newdata, ...) {
     base_newdata <- predictors
     time_var <- fit$time_col
     if (!is.null(time_var)) {
-      if (!(time_var %in% names(base_newdata)) && time_var %in% names(newdata)) {
-        base_newdata[[time_var]] <- newdata[[time_var]]
-      }
-      if (!(time_var %in% names(base_newdata))) {
-        base_newdata[[time_var]] <- rep(1, nrow(base_newdata))
-      }
+      ref_t <- tryCatch({
+        t_obs <- stats::median(as.numeric(fit$fit@data[[time_var]]), na.rm = TRUE)
+        if (is.finite(t_obs) && t_obs > 0) t_obs else 1
+      }, error = function(e) 1)
+      base_newdata[[time_var]] <- rep(ref_t, nrow(base_newdata))
     }
-    return(as.numeric(rstpm2::predict(fit$fit, newdata = base_newdata, type = "lp")))
+    return(withr::with_package("rstpm2", {
+      as.numeric(rstpm2::predict(fit$fit, newdata = base_newdata, type = "link"))
+    }))
   } else if (inherits(fit$fit, "fastml_xgb_survival")) {
     lp <- fastml_xgb_predict_lp(fit$fit, predictors)
     if (identical(fit$fit$objective, "survival:aft")) {
@@ -642,7 +658,11 @@ predict_risk.workflow <- function(fit, newdata, ...) {
   if (missing(newdata)) {
     stop("Please supply 'newdata' when calling predict_risk().")
   }
+  used_linear_pred <- FALSE
   pred_lp <- tryCatch(predict(fit, new_data = newdata, type = "linear_pred"), error = function(e) NULL)
+  if (!is.null(pred_lp)) {
+    used_linear_pred <- TRUE
+  }
   if (is.null(pred_lp)) {
     pred_lp <- tryCatch(predict(fit, new_data = newdata, type = "lp"), error = function(e) NULL)
   }
@@ -650,17 +670,51 @@ predict_risk.workflow <- function(fit, newdata, ...) {
     pred_lp <- tryCatch(predict(fit, new_data = newdata, type = "risk"), error = function(e) NULL)
   }
   if (is.null(pred_lp)) {
-    stop("Unable to compute risk predictions for this workflow. Ensure the engine supports 'linear_pred' or 'lp'.")
+    # Fallback for survival engines without linear_pred (e.g. aorsf / rand_forest):
+    # derive monotone cumulative-hazard risk -log(S(t0)) at a reference time.
+    ref_time <- tryCatch({
+      mold <- workflows::extract_mold(fit)
+      y_col <- mold$outcomes[[1]]
+      if (inherits(y_col, "Surv")) {
+        stats::median(as.numeric(y_col[, 1]), na.rm = TRUE)
+      } else {
+        NA_real_
+      }
+    }, error = function(e) NA_real_)
+    if (!is.finite(ref_time) || ref_time <= 0) ref_time <- 1
+    surv_mat <- tryCatch(
+      predict_survival(fit, newdata = newdata, times = ref_time),
+      error = function(e) NULL
+    )
+    if (!is.null(surv_mat) && nrow(surv_mat) == nrow(newdata) && ncol(surv_mat) >= 1L) {
+      s_vals <- as.numeric(surv_mat[, ncol(surv_mat)])
+      return(-log(pmax(pmin(s_vals, 1), .Machine$double.eps)))
+    }
+    stop("Unable to compute risk predictions for this workflow. Ensure the engine supports 'linear_pred', 'lp', or 'survival'.")
   }
-  if (is.data.frame(pred_lp)) {
+  vals <- if (is.data.frame(pred_lp)) {
     if (".pred" %in% names(pred_lp)) {
-      return(as.numeric(pred_lp$.pred))
+      as.numeric(pred_lp$.pred)
+    } else if (".pred_linear_pred" %in% names(pred_lp)) {
+      as.numeric(pred_lp$.pred_linear_pred)
+    } else {
+      as.numeric(pred_lp[[1]])
     }
-    if (".pred_linear_pred" %in% names(pred_lp)) {
-      return(as.numeric(pred_lp$.pred_linear_pred))
+  } else {
+    as.numeric(pred_lp)
+  }
+  # parsnip/censored proportional_hazards and survival_reg return linear_pred
+  # oriented with increasing survival (higher = lower risk); negate so higher
+  # values consistently indicate greater risk.
+  if (used_linear_pred) {
+    parsnip_fit <- tryCatch(workflows::extract_fit_parsnip(fit), error = function(e) NULL)
+    if (!is.null(parsnip_fit) &&
+        (inherits(parsnip_fit$spec, c("proportional_hazards", "survival_reg")) ||
+         inherits(parsnip_fit$fit, c("coxph", "survreg", "coxnet")))) {
+      vals <- -vals
     }
   }
-  as.numeric(pred_lp)
+  vals
 }
 
 #' @rdname predict_risk
@@ -706,16 +760,30 @@ fastml_align_survival_output <- function(pred_obj, times, n) {
     }
     return(as.matrix(mat))
   }
-  if (is.data.frame(pred_obj) && ".pred_survival" %in% names(pred_obj)) {
-    lst <- pred_obj$.pred_survival
+  if (is.data.frame(pred_obj) &&
+      (".pred_survival" %in% names(pred_obj) || (".pred" %in% names(pred_obj) && is.list(pred_obj$.pred)))) {
+    lst <- if (".pred_survival" %in% names(pred_obj)) pred_obj$.pred_survival else pred_obj$.pred
     res <- matrix(NA_real_, nrow = n, ncol = length(times))
     for (i in seq_along(lst)) {
       entry <- lst[[i]]
-      if (is.null(entry)) next
+      if (is.null(entry) || !is.data.frame(entry)) next
       time_col <- intersect(c(".eval_time", "eval_time", "time"), names(entry))
-      surv_col <- intersect(c(".pred", ".survival", "survival", "surv"), names(entry))
+      surv_col <- intersect(c(".pred_survival", ".pred", ".survival", "survival", "surv"), names(entry))
       if (length(time_col) == 0 || length(surv_col) == 0) next
-      res[i, ] <- stats::approx(entry[[time_col[1]]], entry[[surv_col[1]]], xout = times, method = "constant", rule = 2, f = 0, ties = "ordered")$y
+      et <- as.numeric(entry[[time_col[1]]])
+      sv <- as.numeric(entry[[surv_col[1]]])
+      valid <- is.finite(et) & is.finite(sv)
+      if (!any(valid)) next
+      et <- et[valid]
+      sv <- sv[valid]
+      ord_e <- order(et)
+      et <- et[ord_e]
+      sv <- sv[ord_e]
+      if (length(et) == 1L) {
+        res[i, ] <- rep(sv[1], length(times))
+      } else {
+        res[i, ] <- stats::approx(et, sv, xout = times, method = "constant", rule = 2, f = 0, ties = "ordered")$y
+      }
     }
     return(res)
   }
@@ -738,35 +806,14 @@ predict_survival.fastml_native_survival <- function(fit, newdata, times, ...) {
   predictors <- fastml_prepare_native_survival_predictors(fit, baked, newdata)
   n <- nrow(newdata)
   if (inherits(fit$fit, "coxph")) {
-    base <- tryCatch(survival::basehaz(fit$fit, centered = FALSE), error = function(e) NULL)
-    if (is.null(base) && !is.null(fit$baseline)) {
-      base <- fit$baseline
-      colnames(base) <- c("time", "hazard", "surv")
-    }
-    lp <- tryCatch(stats::predict(fit$fit, newdata = predictors, type = "lp"), error = function(e) rep(NA_real_, n))
-    if (!is.null(base) && nrow(base) > 0) {
-      bh <- data.frame(time = base$time, cumhaz = ifelse("hazard" %in% names(base), base$hazard, base$cumhaz))
-      helper <- list(baseline = data.frame(time = bh$time, cumhaz = bh$cumhaz), feature_names = colnames(predictors))
-      class(helper) <- "fastml_xgb_survival"
-      helper$baseline$surv <- exp(-helper$baseline$cumhaz)
-      helper$booster <- NULL
-      return(fastml_xgb_survival_matrix_cox(helper, lp, times))
-    }
-    return(matrix(NA_real_, nrow = n, ncol = length(times)))
+    return(fastml_coxph_survfit_matrix(fit$fit, predictors, times, n))
   }
   if (inherits(fit$fit, "survreg")) {
-    lp <- tryCatch(stats::predict(fit$fit, newdata = predictors, type = "lp"), error = function(e) rep(NA_real_, n))
-    scale <- tryCatch(fit$fit$scale, error = function(e) 1)
-    dist <- tryCatch(fit$fit$dist, error = function(e) "weibull")
-    if (identical(dist, "weibull")) {
-      lambda <- exp(-lp / scale)
-      k <- 1 / scale
-      mat <- outer(lambda, times^k, FUN = function(l, t) exp(-l * t))
-      mat[mat < 0] <- 0
-      mat[mat > 1] <- 1
-      if (ncol(mat) > 1) {
-        mat <- t(apply(mat, 1, cummin))
-      }
+    mat <- tryCatch(
+      compute_survreg_matrix(fit$fit, predictors, times),
+      error = function(e) NULL
+    )
+    if (!is.null(mat) && nrow(mat) == n && ncol(mat) == length(times)) {
       return(mat)
     }
     return(matrix(NA_real_, nrow = n, ncol = length(times)))
@@ -779,6 +826,44 @@ predict_survival.fastml_native_survival <- function(fit, newdata, times, ...) {
     surv_mat <- fastml_flexsurv_survival_matrix(fit$fit, pred_data, times)
     if (is.null(surv_mat) || nrow(surv_mat) != nrow(newdata)) {
       return(matrix(NA_real_, nrow = nrow(newdata), ncol = length(times)))
+    }
+    return(surv_mat)
+  }
+  if (inherits(fit$fit, c("stpm2", "pstpm2"))) {
+    if (!requireNamespace("rstpm2", quietly = TRUE)) {
+      stop("Package 'rstpm2' is required to predict survival from a Royston-Parmar model.")
+    }
+    n_obs <- nrow(predictors)
+    time_var <- fit$time_col
+    surv_mat <- withr::with_package("rstpm2", {
+      mat <- matrix(NA_real_, nrow = n_obs, ncol = length(times))
+      for (j in seq_along(times)) {
+        nd <- predictors
+        if (!is.null(time_var)) {
+          nd[[time_var]] <- rep(times[j], n_obs)
+        }
+        preds <- tryCatch(
+          as.numeric(rstpm2::predict(fit$fit, newdata = nd, type = "surv")),
+          error = function(e) rep(NA_real_, n_obs)
+        )
+        if (length(preds) == n_obs) {
+          mat[, j] <- preds
+        }
+      }
+      mat
+    })
+    surv_mat <- clamp01(surv_mat)
+    if (is.matrix(surv_mat) && ncol(surv_mat) > 1L) {
+      ord_t <- order(times)
+      inv_ord <- order(ord_t)
+      mat_ord <- surv_mat[, ord_t, drop = FALSE]
+      for (r in seq_len(nrow(mat_ord))) {
+        row_vals <- mat_ord[r, ]
+        if (all(is.finite(row_vals))) {
+          mat_ord[r, ] <- cummin(row_vals)
+        }
+      }
+      surv_mat <- mat_ord[, inv_ord, drop = FALSE]
     }
     return(surv_mat)
   }

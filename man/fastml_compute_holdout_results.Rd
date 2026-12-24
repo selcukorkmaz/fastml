@@ -24,7 +24,9 @@ fastml_compute_holdout_results(
   survival_metric_convention = "fastml",
   precomputed_predictions = NULL,
   summaryFunction = NULL,
-  multiclass_auc = "macro"
+  multiclass_auc = "macro",
+  calibrators = NULL,
+  resolved_thresholds = NULL
 )
 }
 \arguments{
@@ -57,9 +59,12 @@ status (e.g., 0 for censored, 1 for event). Only used when
 \item{event_class}{A single string. Either "first" or "second" to specify which level of truth to consider as the "event".}
 
 \item{class_threshold}{For binary classification, controls how class probabilities
-are converted into hard class predictions. The default is `0.5` (standard threshold).
-Numeric values in (0, 1) set a fixed threshold. Use `"auto"` to tune a threshold
-on training data to maximize F1; use `"model"` to keep the model's default predictions.}
+are converted into hard class predictions. The default is \code{0.5} (standard threshold).
+Numeric values in (0, 1) set a fixed threshold. Use \code{"auto"} (or a metric
+name such as \code{"f1"}, \code{"youden"}, \code{"sens"}, \code{"spec"}) to
+tune a threshold, or \code{"model"} to keep the model's default predictions.
+When \code{resolved_thresholds} supplies an entry for a model (e.g., from
+out-of-fold tuning), it takes precedence over \code{class_threshold}.}
 
 \item{eval_times}{Optional numeric vector of evaluation horizons for survival
 metrics. Passed through to \code{process_model}.}
@@ -84,9 +89,8 @@ defaults for evaluation horizons and t_max. `"tidymodels"` uses
 Brier/IBS normalization; when `eval_times` is `NULL`, time-dependent Brier
 metrics are omitted.}
 
-\item{precomputed_predictions}{Optional data frame or nested list of
-previously generated predictions (per algorithm/engine) to reuse instead
-of recomputing. This is mainly used when combining results across engines.}
+\item{precomputed_predictions}{Reserved for internal API compatibility
+(currently unused; predictions are computed directly from each fitted model).}
 
 \item{summaryFunction}{Optional custom classification metric function passed
 through to \code{process_model} for holdout evaluation.}
@@ -95,6 +99,14 @@ through to \code{process_model} for holdout evaluation.}
 `"macro"` (default, tidymodels) or `"macro_weighted"`. Macro weights each
 class equally, while macro_weighted weights by class prevalence and can
 change model rankings on imbalanced data.}
+
+\item{calibrators}{Optional named list of \code{fastml_calibrator} objects
+(keyed by algorithm or nested by algorithm and engine) to apply during
+binary classification holdout evaluation.}
+
+\item{resolved_thresholds}{Optional named list of pre-resolved threshold
+specifications (keyed by algorithm or nested by algorithm and engine) to
+apply during binary classification holdout evaluation.}
 }
 \value{
 A list with two elements:

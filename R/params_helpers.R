@@ -143,19 +143,13 @@ get_default_params <- function(algo, task, num_predictors = NULL, engine = NULL)
                mixture = NULL
              )
            } else if (engine %in% c("brulee")) {
-             # NOTE: the values below are written on the log10 scale, but this
-             # list supplies fixed (untuned) arguments that parsnip reads on the
-             # natural scale, where a negative penalty is invalid. parsnip
-             # rejects such a value with an error rather than accepting it, so
-             # the mismatch fails loudly; it is recorded here so that the next
-             # reader does not have to rediscover it.
              list(
-               penalty = -3,      # corresponds to a raw penalty of 0.001 (log10(0.001) = -3)
+               penalty = 0.001,   # natural scale (log10(0.001) = -3)
                mixture = 0.0
              )
            } else if (engine %in% c("glmnet")) {
              list(
-               penalty = -2,      # corresponds to a raw penalty of 0.01 (log10(0.01) = -2)
+               penalty = 0.01,    # natural scale (log10(0.01) = -2)
                mixture = 1.0      # pure lasso
              )
            } else if (engine %in% c("h2o")) {
@@ -170,7 +164,7 @@ get_default_params <- function(algo, task, num_predictors = NULL, engine = NULL)
              )
            } else if (engine %in% c("LiblineaR")) {
              list(
-               penalty = -2,      # corresponds to a raw penalty of 0.01 (log10(0.01) = -2)
+               penalty = 0.01,    # natural scale (log10(0.01) = -2)
                mixture = 0        # ridge regularization (mixture = 0)
              )
            } else if (engine %in% c("spark")) {
@@ -189,14 +183,14 @@ get_default_params <- function(algo, task, num_predictors = NULL, engine = NULL)
              # nnet::multinom() uses only a penalty (decay) parameter; its default is 0.0.
              list(penalty = 0.0, mixture = NULL)
            } else if (engine %in% c("brulee")) {
-             # brulee defaults: penalty = 0.001 and mixture = 0.0.
+             # brulee defaults: penalty = 0.0 and mixture = 0.0.
              list(penalty = 0.0, mixture = 0.0)
            } else if (engine %in% c("glmnet")) {
              # glmnet: by convention, we use a penalty of 0.0 and a mixture default of 1.0 (pure lasso).
              list(penalty = 0.0, mixture = 1.0)
            } else if (engine %in% c("h2o")) {
-             # h2o: if no fixed penalty is given, a heuristic is used; here we choose 0.0 with ridge (mixture = 0.0).
-             # list(mixture = 0.0)
+             # h2o: default to penalty = 0.0 with ridge (mixture = 0.0).
+             list(penalty = 0.0, mixture = 0.0)
            } else if (engine %in% c("keras")) {
              # keras_mlp() only uses a penalty parameter (default 0.0); mixture is not applicable.
              list(penalty = 0.0, mixture = NULL)
@@ -212,9 +206,9 @@ get_default_params <- function(algo, task, num_predictors = NULL, engine = NULL)
          # 9. Decision Tree
          "decision_tree" = {
            if (engine %in% c("rpart")) {
-             # rpart uses three parameters:
-             #   tree_depth: 10L, min_n: 5L, cost_complexity: -2 (on log10 scale, i.e., 10^(-2) = 0.01)
-             list(tree_depth = 10L, min_n = 5L, cost_complexity = -2)
+             # rpart uses natural-scale defaults:
+             #   tree_depth: 10L, min_n: 5L, cost_complexity: 0.01 (log10 = -2)
+             list(tree_depth = 10L, min_n = 5L, cost_complexity = 0.01)
            } else if (engine %in% c("C5.0")) {
              # C5.0 uses only the minimal node size
              list(min_n = 5L)
@@ -228,7 +222,7 @@ get_default_params <- function(algo, task, num_predictors = NULL, engine = NULL)
              list(tree_depth = 5L, min_n = 2L)
            } else {
              # Fallback defaults (using rpart defaults)
-             list(tree_depth = 10L, min_n = 5L, cost_complexity = -2)
+             list(tree_depth = 10L, min_n = 5L, cost_complexity = 0.01)
            }
          },
 
@@ -287,7 +281,7 @@ get_default_params <- function(algo, task, num_predictors = NULL, engine = NULL)
                activation   = "relu",
                # mixture      = 0.0,
                dropout      = 0.0,
-               learn_rate   = -1
+               learn_rate   = 0.1
              )
            } else if (engine %in% c("h2o")) {
              list(
@@ -433,8 +427,12 @@ get_default_tune_params <- function(algo, train_data, label, engine) {
 
            if (engine %in% c("glm", "gee", "glmer", "stan", "stan_glmer")) {
              list(penalty = NULL, mixture = NULL)
-           } else if (engine %in% c("brulee", "glmnet", "h2o", "LiblineaR", "spark")) {
+           } else if (engine %in% c("brulee", "glmnet", "h2o", "spark")) {
              list(penalty = c(-5, 0), mixture = c(0, 1))
+           } else if (engine %in% c("LiblineaR")) {
+             # LiblineaR supports only pure L2 (mixture = 0) or L1 (mixture = 1),
+             # rejecting intermediate values like 0.5; tune penalty on log10 scale.
+             list(penalty = c(-5, 0), mixture = NULL)
            } else if (engine %in% c("keras")) {
              list(penalty = c(-5, 0), mixture = NULL)
            } else {
@@ -445,27 +443,13 @@ get_default_tune_params <- function(algo, train_data, label, engine) {
          },
 
          "multinom_reg" = {
-           if (engine %in% c("nnet")) {
-             # nnet::multinom() uses only a penalty (decay) parameter; its default is 0.0.
-             list(penalty = 0.0, mixture = NULL)
-           } else if (engine %in% c("brulee")) {
-             # brulee defaults: penalty = 0.001 and mixture = 0.0.
-             list(penalty = 0.001, mixture = 0.0)
-           } else if (engine %in% c("glmnet")) {
-             # glmnet: by convention, we use a penalty of 0.0 and a mixture default of 1.0 (pure lasso).
-             list(penalty = 0.0, mixture = 1.0)
-           } else if (engine %in% c("h2o")) {
-             # h2o: if no fixed penalty is given, a heuristic is used; here we choose 0.0 with ridge (mixture = 0.0).
-             list(penalty = 0.0, mixture = 0.0)
-           } else if (engine %in% c("keras")) {
-             # keras_mlp() only uses a penalty parameter (default 0.0); mixture is not applicable.
-             list(penalty = 0.0, mixture = NULL)
-           } else if (engine %in% c("spark")) {
-             # sparklyr: defaults are typically 0.0 for both penalty and mixture.
-             list(penalty = 0.0, mixture = 0.0)
+           # Ranges are written on dials' transformed (log10) scale for penalty.
+           if (engine %in% c("nnet", "keras")) {
+             list(penalty = c(-5, 0), mixture = NULL)
+           } else if (engine %in% c("brulee", "glmnet", "h2o", "spark")) {
+             list(penalty = c(-5, 0), mixture = c(0, 1))
            } else {
-             # Fallback default if engine not recognized.
-             list(penalty = 0.0, mixture = 0.0)
+             list(penalty = c(-5, 0), mixture = c(0, 1))
            }
          },
 
@@ -500,7 +484,7 @@ get_default_tune_params <- function(algo, train_data, label, engine) {
 
          # 13. Naive Bayes
          "naive_Bayes" = list(
-           smoothness = c(0, 1),
+           smoothness = c(0.1, 2),
            Laplace = c(0, 1)
          ),
 

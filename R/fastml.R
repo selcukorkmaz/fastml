@@ -1,12 +1,10 @@
 #' Fast Machine Learning Function
 #'
-#' Trains and evaluates multiple classification or regression models automatically detecting the task based on the target variable type.
-#'
-#' Fast Machine Learning Function
-#'
-#' Trains and evaluates multiple classification or regression models. The function automatically
-#' detects the task based on the target variable type and can perform advanced hyperparameter tuning
-#' using various tuning strategies.
+#' Trains and evaluates multiple classification, regression, or survival models.
+#' The function automatically detects the task based on the target variable type,
+#' prevents preprocessing data leakage via guarded resampling, and supports
+#' hyperparameter tuning, out-of-fold probability calibration, and threshold
+#' optimization.
 #'
 #' @param data A data frame containing the complete dataset. If both `train_data` and `test_data` are `NULL`, `fastml()` will split this into training and testing sets according to `test_size` and `stratify`. When `group_cols` is supplied, the holdout keeps groups intact; when `block_col` is supplied, the holdout uses the last rows in time order; when both are supplied, the holdout is cut at the latest point that keeps every group intact, so both guarantees hold at once. Defaults to `NULL`.
 #' @param train_data A data frame pre-split for model training. If provided, `test_data` must also be supplied, and no internal splitting will occur. Defaults to `NULL`.
@@ -34,11 +32,16 @@
 #'   realized proportion whenever it differs at all.
 #' @param resampling_method A string specifying the resampling method for model evaluation. Default is \code{"cv"}
 #'   (cross-validation) for classification/regression. Other options include \code{"none"}, \code{"boot"},
-#'   \code{"repeatedcv"}, \code{"grouped_cv"}, \code{"blocked_cv"}, \code{"rolling_origin"}, and \code{"nested_cv"}.
-#'   For survival tasks, resampling is supported for parsnip-compatible engines (e.g., censored/ranger, glmnet).
-#'   Native survival engines (flexsurv/rstpm2/custom xgboost) ignore resampling and will error if custom resamples
-#'   are supplied. When the task auto-detects survival and \code{resampling_method} is omitted, it defaults to
-#'   \code{"none"} so native engines continue to run; set it explicitly to enable resampling for parsnip survival fits.
+#'   \code{"repeatedcv"}, \code{"validation_split"}, \code{"grouped_cv"}, \code{"blocked_cv"}, \code{"rolling_origin"}, and \code{"nested_cv"}.
+#'   For survival tasks, guarded fold-local resampling (\code{"cv"}, \code{"repeatedcv"},
+#'   \code{"boot"}, \code{"grouped_cv"}, \code{"blocked_cv"}, \code{"rolling_origin"},
+#'   \code{"validation_split"}, or custom \code{resamples}) is supported for both
+#'   parsnip-compatible and native survival engines (\code{cox_ph}, \code{stratified_cox},
+#'   \code{survreg}, \code{parametric_surv}, \code{piecewise_exp}, \code{royston_parmar},
+#'   and \code{xgboost_aft}); \code{"nested_cv"} is not yet supported for survival tasks.
+#'   When \code{task} is (or auto-detects as) \code{"survival"} and \code{resampling_method}
+#'   is omitted, it defaults to \code{"none"} for backward compatibility; set
+#'   \code{resampling_method} explicitly to enable guarded resampling for survival models.
 #'   When \code{group_cols} is supplied (without \code{block_col}) and \code{resampling_method} is omitted, it
 #'   defaults to \code{"grouped_cv"}, with a message, so that the folds keep groups intact as the holdout does.
 #'   Combining \code{group_cols} or \code{block_col} with a method that builds folds from rows (\code{"cv"},
@@ -128,7 +131,7 @@
 #'   supplied here can be checked against the one that was used.
 #'
 #'   Default is \code{NULL}, in which case the package defaults documented in
-#'   \code{\link{availableMethods}} and the package vignette are used.
+#'   \code{\link{availableMethods}} and \code{\link{get_default_params}} are used.
 #' @param engine_params A named list of engine-level arguments to pass directly
 #'   to the underlying model fitting functions. Use this for fixed settings that
 #'   should apply whenever an engine is fitted (for example,
@@ -141,11 +144,25 @@
 #'   classification, options include \code{"accuracy"}, \code{"roc_auc"},
 #'   \code{"logloss"}, \code{"brier_score"}, and \code{"ece"} (plus other class metrics).
 #' @param class_threshold For binary classification, controls how class probabilities
-#'   are converted into hard class predictions during holdout evaluation. The default
-#'   is \code{0.5} (standard threshold). Numeric values in (0, 1) set a fixed threshold.
-#'   Use \code{"auto"} to tune a threshold on training data to maximize F1, or specify
-#'   a metric name (e.g., \code{"sens"}, \code{"spec"}, \code{"youden"}) to optimize
-#'   for that metric. Use \code{"model"} to keep the model's default predictions.
+#'   are converted into hard class predictions during holdout evaluation and in
+#'   \code{\link{predict.fastml}}. The default is \code{0.5} (standard threshold).
+#'   Numeric values in (0, 1) set a fixed threshold. Use \code{"auto"} to tune a
+#'   threshold to maximize F1 (or the selected class metric), or specify a metric
+#'   name (e.g., \code{"sens"}, \code{"spec"}, \code{"precision"}, \code{"f_meas"},
+#'   \code{"accuracy"}, \code{"youden"}) to optimize for that metric. When
+#'   resampling is enabled, threshold tuning is performed strictly on out-of-fold
+#'   predictions to avoid in-sample overfitting; when resampling is disabled
+#'   (\code{resampling_method = "none"}), it falls back to in-sample training
+#'   predictions with a warning. Use \code{"model"} to keep the model's default
+#'   predictions.
+#' @param calibrate_probs Character string controlling post-hoc out-of-fold
+#'   probability calibration for binary classification models. One of
+#'   \code{"none"} (default), \code{"platt"} (logistic / Platt scaling), or
+#'   \code{"isotonic"} (isotonic regression via pool-adjacent-violators).
+#'   Calibrators are fitted strictly on out-of-fold predictions from guarded
+#'   resampling, evaluated on the holdout set, and applied automatically in
+#'   \code{\link{predict.fastml}}. Requires binary classification and resampling
+#'   (\code{resampling_method != "none"} or supplied \code{resamples}).
 #' @param algorithm_engines A named list specifying the engine to use for each algorithm.
 #' @param use_parsnip_defaults Logical. If \code{TRUE}, fastml uses parsnip's default
 #'   engines instead of fastml's optimized defaults. This provides compatibility with
@@ -188,7 +205,9 @@
 #' @param resamples Optional rsample object providing custom resampling splits.
 #'   If supplied, \code{resampling_method}, \code{folds}, and \code{repeats} are
 #'   ignored.
-#' @param summaryFunction A custom summary function for model evaluation. Default is \code{NULL}.
+#' @param summaryFunction A custom classification metric function (passed to
+#'   \code{yardstick::new_class_metric()}) for model evaluation. Only supported
+#'   for classification tasks. Default is \code{NULL}.
 #' @param use_default_tuning Logical. Tuning only runs when resamples are supplied and
 #'   \code{tuning_strategy} is not \code{"none"}. If \code{TRUE} and
 #'   \code{tune_params} is \code{NULL}, default grids are used; if
@@ -297,7 +316,7 @@
 #' prevalence and can change model rankings on imbalanced data. Keep the same
 #' setting when comparing runs.
 #'
-#' ## Tuning: Speed vs Robustness Trade-offs
+#' \subsection{Tuning: Speed vs Robustness Trade-offs}{
 #'
 #' Hyperparameter tuning involves a fundamental trade-off between computational
 #' cost and the likelihood of finding optimal hyperparameters. fastml provides
@@ -312,7 +331,7 @@
 #' }
 #' *Grid size shown for 5 tunable parameters (levels^5)
 #'
-#' **Recommendations:**
+#' \strong{Recommendations:}
 #' \itemize{
 #'   \item Start with \code{tuning_complexity = "quick"} during development
 #'   \item Use \code{"balanced"} (default) for most production pipelines
@@ -323,6 +342,7 @@
 #'
 #' Use \code{\link{print_tuning_presets}} to see all presets and
 #' \code{\link{estimate_tuning_time}} to estimate runtime before starting.
+#' }
 #'
 #' @section Factor Level Warning:
 #' For binary classification, the interpretation of metrics like sensitivity, specificity,
@@ -349,38 +369,49 @@
 #' @return An object of class \code{fastml} containing the best model,
 #'   performance metrics, and other information. Among its components,
 #'   \code{resampling_plan} records the resampling design that was used,
-#'   \code{preprocessor} the preprocessing specification, and
+#'   \code{preprocessor} the preprocessing specification,
+#'   \code{oof_predictions} the out-of-fold assessment predictions per model
+#'   (when resampling is enabled),
+#'   \code{calibrators} any fitted out-of-fold probability calibrators,
+#'   \code{class_thresholds} the resolved binary classification thresholds per
+#'   model, and
 #'   \code{tuning_grid} the tuning grid that was actually searched, listed per
 #'   algorithm and engine with each parameter marked as coming from the user or
 #'   from the package defaults.
 #' @examples
-#' \donttest{
-#' # Example 1: Using the iris dataset for binary classification (excluding 'setosa')
-#' data(iris)
-#' iris <- iris[iris$Species != "setosa", ]  # Binary classification
-#' iris$Species <- factor(iris$Species)
-#'
-#' # Define a custom tuning grid for the ranger engine
-#' tune <- list(
-#'   rand_forest = list(
-#'     ranger = list(mtry = c(1, 3))
-#'   )
-#' )
-#'
-#' # Train models with custom tuning
-#' model <- fastml(
-#'   data = iris,
+#' # Quick binary classification example using only core Imports
+#' iris_bin <- iris[iris$Species != "setosa", ]
+#' iris_bin$Species <- factor(iris_bin$Species)
+#' fit <- fastml(
+#'   data = iris_bin,
 #'   label = "Species",
-#'   algorithms = "rand_forest",
-#'   tune_params = tune,
-#'   use_default_tuning = TRUE
+#'   algorithms = "logistic_reg",
+#'   resampling_method = "cv",
+#'   folds = 3,
+#'   seed = 42
 #' )
+#' print(fit)
 #'
-#' # View model summary
-#' summary(model)
-#'
-#'
-#'   }
+#' \donttest{
+#' # Example with custom tuning for the ranger engine (Suggests)
+#' if (requireNamespace("ranger", quietly = TRUE)) {
+#'   tune <- list(
+#'     rand_forest = list(
+#'       ranger = list(mtry = c(1, 3))
+#'     )
+#'   )
+#'   model <- fastml(
+#'     data = iris_bin,
+#'     label = "Species",
+#'     algorithms = "rand_forest",
+#'     tune_params = tune,
+#'     use_default_tuning = TRUE,
+#'     folds = 3,
+#'     seed = 42
+#'   )
+#'   summary(model)
+#' }
+#' }
 #'
 #' @export
 fastml <- function(data = NULL,
@@ -409,6 +440,7 @@ fastml <- function(data = NULL,
                    engine_params = list(),
                    metric = NULL,
                    class_threshold = 0.5,
+                   calibrate_probs = "none",
                    algorithm_engines = NULL,
                    use_parsnip_defaults = FALSE,
                    warn_engine_defaults = TRUE,
@@ -444,6 +476,7 @@ fastml <- function(data = NULL,
   resampling_method_missing <- missing(resampling_method)
   folds_missing <- missing(folds)
   bootstrap_seed_missing <- missing(bootstrap_seed)
+  stratify_missing <- missing(stratify)
   audit_env <- fastml_init_audit_env(audit_mode)
 
   .fastml_old_seed <- if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
@@ -466,6 +499,7 @@ fastml <- function(data = NULL,
   # FALSE once the formal has been assigned.
   missing_event_class <- missing(event_class)
   event_class <- match.arg(event_class, c("first", "second"))
+  calibrate_probs <- fastml_normalize_calibrate_probs(calibrate_probs)
   tuning_strategy <- match.arg(tuning_strategy, c("grid", "bayes", "none"))
   tuning_complexity <- match.arg(tuning_complexity, c("balanced", "quick", "thorough", "exhaustive"))
 
@@ -684,7 +718,13 @@ fastml <- function(data = NULL,
     }
   }
 
-  # Early check: label column must not contain missing values for non-survival tasks
+  # Early check: label column(s) must exist in test_data as well when pre-split,
+  # and must not contain missing values for non-survival tasks.
+  if (is.null(data) && !is.null(test_data)) {
+    if (!all(label %in% names(test_data))) {
+      stop("Label variable(s) must exist in both 'train_data' and 'test_data'.")
+    }
+  }
   if (!is.null(label) &&
       length(label) == 1 &&
       task != "survival" &&
@@ -700,6 +740,20 @@ fastml <- function(data = NULL,
           missing_targets
         )
       )
+    }
+    if (is.null(data) && !is.null(test_data) && label %in% names(test_data)) {
+      missing_test_targets <- sum(is.na(test_data[[label]]))
+      if (missing_test_targets > 0) {
+        stop(
+          sprintf(
+            "Error: The label variable '%s' in 'test_data' contains %d missing values (NA).
+            Rows with missing targets cannot be used for evaluation.
+            Please filter these rows out before running fastml.",
+            label,
+            missing_test_targets
+          )
+        )
+      }
     }
   }
 
@@ -772,10 +826,12 @@ fastml <- function(data = NULL,
       set.seed(seed_val)
     }
     if (use_strata && !identical(holdout_mode, "random")) {
-      warning(
-        "Stratified holdout is only supported for random splitting; proceeding without stratification.",
-        call. = FALSE
-      )
+      if (!stratify_missing) {
+        warning(
+          "Stratified holdout is only supported for random splitting; proceeding without stratification.",
+          call. = FALSE
+        )
+      }
       use_strata <- FALSE
     }
 
@@ -966,11 +1022,129 @@ fastml <- function(data = NULL,
     train_data <- split_result$train_data
     test_data  <- split_result$test_data
   } else {
-    # Pre-split data: drop the excluded columns from both sets.
+    # Pre-split data: drop the excluded columns from both sets and apply
+    # parity validation and coercions matching the single-data path.
     exclude <- resolve_exclude(exclude, union(colnames(train_data), colnames(test_data)))
     if (length(exclude) > 0) {
       train_data <- dplyr::select(train_data, -dplyr::any_of(exclude))
       test_data <- dplyr::select(test_data, -dplyr::any_of(exclude))
+    }
+    if (is.null(recipe) && !is.null(impute_method) && impute_method == "error" &&
+        (anyNA(train_data) || anyNA(test_data))) {
+      stop("Data contains NAs and 'impute_method = \"error\"'. Handle missing values first.")
+    }
+    if (is.null(recipe)) {
+      integer_cols <- names(train_data)[vapply(train_data, is.integer, logical(1))]
+      label_cols_chk <- label
+      integer_predictors <- setdiff(integer_cols, label_cols_chk)
+      if (length(integer_predictors) > 0) {
+        low_cardinality <- integer_predictors[vapply(
+          train_data[integer_predictors],
+          function(col) length(unique(col[!is.na(col)])) <= 10,
+          logical(1)
+        )]
+        if (length(low_cardinality) > 0) {
+          warning(
+            paste(
+              "Integer predictors are treated as numeric.",
+              "If any of these are categorical codes, convert them to factor before calling fastml:",
+              paste(low_cardinality, collapse = ", ")
+            ),
+            call. = FALSE
+          )
+        }
+      }
+      char_cols_train <- names(train_data)[vapply(train_data, is.character, logical(1))]
+      for (cc in char_cols_train) {
+        train_data[[cc]] <- as.factor(train_data[[cc]])
+        if (cc %in% names(test_data)) {
+          # Preserve training levels first while keeping novel test levels intact
+          # so recipe step_novel() can handle them downstream.
+          test_chr <- as.character(test_data[[cc]])
+          all_levs <- union(levels(train_data[[cc]]), unique(test_chr[!is.na(test_chr)]))
+          test_data[[cc]] <- factor(test_chr, levels = all_levs)
+        }
+      }
+      char_cols_test_only <- setdiff(
+        names(test_data)[vapply(test_data, is.character, logical(1))],
+        char_cols_train
+      )
+      for (cc in char_cols_test_only) {
+        test_data[[cc]] <- as.factor(test_data[[cc]])
+      }
+      train_data <- train_data %>%
+        dplyr::mutate(dplyr::across(where(is.integer), as.numeric))
+      test_data <- test_data %>%
+        dplyr::mutate(dplyr::across(where(is.integer), as.numeric))
+    }
+  }
+
+  # Guard against holdout leakage when custom `resamples` were built on the
+  # full (unsplit) dataset instead of strictly on `train_data`.
+  if (custom_resamples) {
+    resamp_splits_obj <- if (fastml_is_resample_plan(resamples)) {
+      tryCatch(fastml_resample_splits(resamples), error = function(e) NULL)
+    } else if (inherits(resamples, "rset")) {
+      resamples
+    } else {
+      NULL
+    }
+    if (!is.null(resamp_splits_obj) && is.data.frame(resamp_splits_obj) && "splits" %in% names(resamp_splits_obj)) {
+      split_src_rows <- vapply(resamp_splits_obj$splits, function(sp) {
+        if (!is.null(sp) && is.data.frame(sp$data)) nrow(sp$data) else NA_integer_
+      }, integer(1))
+      split_src_rows <- split_src_rows[is.finite(split_src_rows)]
+      if (length(split_src_rows) > 0L && any(split_src_rows > nrow(train_data))) {
+        stop(
+          sprintf(
+            paste(
+              "Custom 'resamples' was built on %d rows, which exceeds 'train_data' (%d rows)",
+              "and would leak holdout 'test_data' rows into resampling and model selection.",
+              "Split your data first, pass 'train_data' and 'test_data' to fastml(),",
+              "and construct 'resamples' strictly on 'train_data'."
+            ),
+            max(split_src_rows), nrow(train_data)
+          ),
+          call. = FALSE
+        )
+      }
+      if (is.null(data) && length(split_src_rows) > 0L) {
+        if (any(split_src_rows != nrow(train_data))) {
+          stop(
+            sprintf(
+              paste(
+                "Custom 'resamples' was built on %d rows, which does not match 'train_data' (%d rows).",
+                "Construct 'resamples' strictly on 'train_data' to avoid holdout leakage or misalignment."
+              ),
+              split_src_rows[which(split_src_rows != nrow(train_data))[1]],
+              nrow(train_data)
+            ),
+            call. = FALSE
+          )
+        }
+        first_sp_data <- tryCatch(resamp_splits_obj$splits[[1]]$data, error = function(e) NULL)
+        if (is.data.frame(first_sp_data) && is.data.frame(test_data) &&
+            isTRUE(all.equal(first_sp_data, test_data, check.attributes = FALSE)) &&
+            !isTRUE(all.equal(train_data, test_data, check.attributes = FALSE))) {
+          stop(
+            paste(
+              "Custom 'resamples' appears to have been built on 'test_data' instead of 'train_data',",
+              "which would leak holdout rows into resampling and model selection."
+            ),
+            call. = FALSE
+          )
+        }
+      }
+      if (!is.null(data)) {
+        warning(
+          paste(
+            "Custom 'resamples' was supplied together with unsplit 'data'; fastml cannot verify",
+            "that 'resamples' rows are disjoint from the internal holdout split.",
+            "Pass pre-split 'train_data' and 'test_data' with 'resamples' built on 'train_data'."
+          ),
+          call. = FALSE
+        )
+      }
     }
   }
 
@@ -1079,7 +1253,7 @@ fastml <- function(data = NULL,
       train_data <- split_result$train_data
       test_data  <- split_result$test_data
       target_var <- train_data[[label]]
-    } else {
+    } else if (!stratify_missing) {
       warning(
         "Stratified holdout is not supported for grouped/time-based splitting; keeping the existing holdout split.",
         call. = FALSE
@@ -1156,6 +1330,12 @@ fastml <- function(data = NULL,
   if (task == "survival") {
     warned_xgb <- FALSE
     warned_rf <- FALSE
+    migrate_algo_key <- function(lst, old_key, new_key) {
+      if (is.list(lst) && !is.null(lst[[old_key]]) && is.null(lst[[new_key]])) {
+        lst[[new_key]] <- lst[[old_key]]
+      }
+      lst
+    }
     for (i in seq_along(algorithms)) {
       alg <- algorithms[[i]]
       if (identical(alg, "xgboost")) {
@@ -1164,14 +1344,21 @@ fastml <- function(data = NULL,
           warned_xgb <- TRUE
         }
         algorithms[[i]] <- "xgboost_aft"
+        algorithm_engines <- migrate_algo_key(algorithm_engines, "xgboost", "xgboost_aft")
+        engine_params <- migrate_algo_key(engine_params, "xgboost", "xgboost_aft")
+        tune_params <- migrate_algo_key(tune_params, "xgboost", "xgboost_aft")
       } else if (identical(alg, "rand_forest")) {
         if (!warned_rf) {
           warning("Survival 'rand_forest' uses censored RF engines; prefer 'rand_forest_survival' (alias added).")
           warned_rf <- TRUE
         }
         algorithms[[i]] <- "rand_forest_survival"
+        algorithm_engines <- migrate_algo_key(algorithm_engines, "rand_forest", "rand_forest_survival")
+        engine_params <- migrate_algo_key(engine_params, "rand_forest", "rand_forest_survival")
+        tune_params <- migrate_algo_key(tune_params, "rand_forest", "rand_forest_survival")
       }
     }
+    algorithms <- algorithms[!duplicated(algorithms)]
   }
 
 
@@ -1249,6 +1436,41 @@ fastml <- function(data = NULL,
           is.null(engine_params[["logistic_reg"]])) {
         engine_params[["logistic_reg"]] <- engine_params[["multinom_reg"]]
       }
+    } else if (n_classes > 2 && "logistic_reg" %in% algorithms) {
+      warning(
+        sprintf(
+          "Binary logistic regression ('logistic_reg') is not applicable to %d-class outcomes. Using multinomial regression ('multinom_reg') instead.",
+          n_classes
+        ),
+        call. = FALSE
+      )
+      algorithms[algorithms == "logistic_reg"] <- "multinom_reg"
+      algorithms <- algorithms[!duplicated(algorithms)]
+
+      if (!is.null(algorithm_engines) &&
+          !is.null(algorithm_engines[["logistic_reg"]]) &&
+          is.null(algorithm_engines[["multinom_reg"]])) {
+        allowed_multinom_engines <- c("nnet", "brulee", "glmnet", "h2o", "keras", "spark")
+        candidate_engines <- intersect(
+          as.character(algorithm_engines[["logistic_reg"]]),
+          allowed_multinom_engines
+        )
+        if (length(candidate_engines) > 0) {
+          algorithm_engines[["multinom_reg"]] <- candidate_engines
+        }
+      }
+
+      if (!is.null(tune_params) &&
+          !is.null(tune_params[["logistic_reg"]]) &&
+          is.null(tune_params[["multinom_reg"]])) {
+        tune_params[["multinom_reg"]] <- tune_params[["logistic_reg"]]
+      }
+
+      if (!is.null(engine_params) &&
+          !is.null(engine_params[["logistic_reg"]]) &&
+          is.null(engine_params[["multinom_reg"]])) {
+        engine_params[["multinom_reg"]] <- engine_params[["logistic_reg"]]
+      }
     }
 
     if (n_classes >= 2) {
@@ -1286,6 +1508,55 @@ fastml <- function(data = NULL,
     positive_class <- NULL
   } else {
     positive_class <- NULL
+  }
+
+  if (!is.null(summaryFunction) && !identical(task, "classification")) {
+    stop("'summaryFunction' is only supported for classification tasks.", call. = FALSE)
+  }
+
+  if (!identical(calibrate_probs, "none")) {
+    if (!identical(task, "classification") || !exists("n_classes", inherits = FALSE) || !identical(n_classes, 2L)) {
+      stop(
+        "'calibrate_probs' is only supported for binary classification tasks.",
+        call. = FALSE
+      )
+    }
+    if (identical(resampling_method, "none") && !custom_resamples) {
+      stop(
+        paste(
+          "Probability calibration requires resampling so the calibrator can be fitted",
+          "on out-of-fold predictions without leakage. Set a 'resampling_method' (e.g.,",
+          "\"cv\") or supply 'resamples', or leave calibrate_probs = \"none\"."
+        ),
+        call. = FALSE
+      )
+    }
+  }
+
+  threshold_spec_resolved <- if (identical(task, "classification") &&
+                                 exists("n_classes", inherits = FALSE) &&
+                                 identical(n_classes, 2L)) {
+    fastml_resolve_class_threshold_spec(class_threshold, metric)
+  } else {
+    NULL
+  }
+
+  will_tune_models <- !identical(tuning_strategy, "none") &&
+    (isTRUE(use_default_tuning) || (!is.null(tune_params) && length(tune_params) > 0L))
+  if (will_tune_models &&
+      !identical(resampling_method, "nested_cv") &&
+      (!identical(resampling_method, "none") || custom_resamples) &&
+      (!identical(calibrate_probs, "none") ||
+       (!is.null(threshold_spec_resolved) && identical(threshold_spec_resolved$mode, "tuned")))) {
+    warning(
+      paste(
+        "Hyperparameter tuning and post-hoc calibration/threshold selection are",
+        "sharing the same non-nested resamples; out-of-fold predictions of the",
+        "selected configuration can be mildly optimistic.",
+        "Consider resampling_method = \"nested_cv\" for unbiased outer out-of-fold predictions."
+      ),
+      call. = FALSE
+    )
   }
 
   skip_recipe_imputation <- FALSE
@@ -1363,7 +1634,10 @@ fastml <- function(data = NULL,
     # Build a default recipe, possibly skipping recipe-based imputation if advanced used
     recipe <- recipe(as.formula(paste(label, "~ .")), data = train_data)
     if (task == "survival") {
-      recipe <- recipe %>% step_rm(all_of(label_surv))
+      recipe <- recipe %>%
+        recipes::update_role(dplyr::all_of(label_surv), new_role = "survival_outcome") %>%
+        recipes::update_role_requirements("survival_outcome", bake = FALSE) %>%
+        step_rm(all_of(label_surv))
     }
 
     # Grouping and ordering columns define the resampling structure only; keep
@@ -1533,12 +1807,185 @@ fastml <- function(data = NULL,
   tuning_grid <- attr(models, "tuning_grids")
   attr(models, "tuning_grids") <- NULL
 
-  models <- models[sapply(models, function(x) length(x) > 0)]
+  models <- models[vapply(models, function(x) length(x) > 0L, logical(1))]
 
   engine_names <- get_engine_names(models)
 
   if (length(models) == 0) {
     stop("No models were successfully trained.")
+  }
+
+  fit_oof_calibrators_and_thresholds <- function(models_list,
+                                                 eng_names_map,
+                                                 resamp_res,
+                                                 nested_res,
+                                                 truth_levels_bin,
+                                                 threshold_spec,
+                                                 resampling_disabled_flag) {
+    calibrators_out <- if (!identical(calibrate_probs, "none")) list() else NULL
+    thresholds_out <- if (identical(threshold_spec$mode, "tuned") || identical(threshold_spec$mode, "fixed")) {
+      list()
+    } else {
+      NULL
+    }
+    lookup_oof <- function(alg_name, eng_name) {
+      if (!is.null(resamp_res) && !is.null(resamp_res[[alg_name]])) {
+        entry <- resamp_res[[alg_name]]
+        if (is.list(entry) && !is.data.frame(entry)) {
+          if (!is.null(eng_name) && !is.na(eng_name) && !is.null(entry[[eng_name]]) &&
+              !is.null(entry[[eng_name]]$oof_predictions)) {
+            return(entry[[eng_name]]$oof_predictions)
+          }
+          if (!is.null(entry$oof_predictions)) {
+            return(entry$oof_predictions)
+          }
+        }
+      }
+      if (!is.null(nested_res) && !is.null(nested_res[[alg_name]])) {
+        entry <- nested_res[[alg_name]]
+        if (is.list(entry) && !is.data.frame(entry)) {
+          if (!is.null(eng_name) && !is.na(eng_name) && !is.null(entry[[eng_name]]) &&
+              !is.null(entry[[eng_name]]$oof_predictions)) {
+            return(entry[[eng_name]]$oof_predictions)
+          }
+          if (!is.null(entry$oof_predictions)) {
+            return(entry$oof_predictions)
+          }
+        }
+      }
+      NULL
+    }
+    warned_insample_thr <- FALSE
+
+    for (alg in names(models_list)) {
+      mod_entry <- models_list[[alg]]
+      is_nested_mod <- is.list(mod_entry) &&
+        !inherits(mod_entry, "workflow") &&
+        !inherits(mod_entry, "tune_results") &&
+        !inherits(mod_entry, "fastml_native_survival")
+      eng_vec <- if (is_nested_mod) {
+        names(mod_entry)
+      } else {
+        eng_cand <- tryCatch(eng_names_map[[alg]], error = function(e) NULL)
+        if (!is.null(eng_cand) && length(eng_cand) >= 1 && !is.na(eng_cand[1])) eng_cand[1] else NA_character_
+      }
+
+      for (eng in eng_vec) {
+        oof_df <- lookup_oof(alg, eng)
+        cal_obj <- NULL
+
+        if (!identical(calibrate_probs, "none")) {
+          if (!is.null(oof_df)) {
+            cal_obj <- fastml_fit_calibrator(
+              oof_df = oof_df,
+              method = calibrate_probs,
+              event_class = event_class,
+              truth_levels = truth_levels_bin
+            )
+          }
+          if (!is.null(cal_obj)) {
+            if (is.null(calibrators_out[[alg]])) calibrators_out[[alg]] <- list()
+            calibrators_out[[alg]][[as.character(eng)]] <- cal_obj
+          }
+        }
+
+        if (identical(threshold_spec$mode, "tuned")) {
+          if (!is.null(oof_df)) {
+            thr_val <- fastml_tune_threshold_from_oof(
+              oof_df = oof_df,
+              method = threshold_spec$metric,
+              event_class = event_class,
+              truth_levels = truth_levels_bin,
+              calibrator = cal_obj,
+              calibrate_method = if (!is.null(cal_obj)) calibrate_probs else "none"
+            )
+            raw_thr_val <- if (!is.null(cal_obj)) {
+              fastml_tune_threshold_from_oof(
+                oof_df = oof_df,
+                method = threshold_spec$metric,
+                event_class = event_class,
+                truth_levels = truth_levels_bin,
+                calibrator = NULL,
+                calibrate_method = "none"
+              )
+            } else {
+              thr_val
+            }
+            if (is.finite(thr_val)) {
+              if (is.null(thresholds_out[[alg]])) thresholds_out[[alg]] <- list()
+              thresholds_out[[alg]][[as.character(eng)]] <- list(
+                value = thr_val,
+                raw_value = if (is.finite(raw_thr_val)) raw_thr_val else NA_real_,
+                metric = threshold_spec$metric,
+                source = "oof"
+              )
+            } else {
+              warning(
+                sprintf(
+                  paste(
+                    "Out-of-fold threshold tuning did not produce a finite threshold for '%s (%s)'",
+                    "(e.g. class probabilities may be unavailable); falling back to default handling."
+                  ),
+                  alg, as.character(eng)
+                ),
+                call. = FALSE
+              )
+            }
+          } else if (!warned_insample_thr) {
+            if (isTRUE(resampling_disabled_flag)) {
+              warning(
+                paste(
+                  "Out-of-fold predictions are unavailable because resampling is disabled;",
+                  "tuning 'class_threshold' on in-sample training predictions, which may be",
+                  "biased for flexible models. Enable resampling (e.g., resampling_method = \"cv\")",
+                  "for leakage-free out-of-fold threshold tuning."
+                ),
+                call. = FALSE
+              )
+            } else {
+              warning(
+                sprintf(
+                  paste(
+                    "Out-of-fold predictions are unavailable for '%s (%s)';",
+                    "falling back to in-sample training predictions for 'class_threshold' tuning."
+                  ),
+                  alg, as.character(eng)
+                ),
+                call. = FALSE
+              )
+            }
+            warned_insample_thr <- TRUE
+          }
+        } else if (identical(threshold_spec$mode, "fixed")) {
+          if (is.null(thresholds_out[[alg]])) thresholds_out[[alg]] <- list()
+          thresholds_out[[alg]][[as.character(eng)]] <- list(
+            value = threshold_spec$value,
+            raw_value = threshold_spec$value,
+            metric = "fixed",
+            source = "fixed"
+          )
+        }
+      }
+    }
+    if (length(calibrators_out) == 0L) calibrators_out <- NULL
+    if (length(thresholds_out) == 0L) thresholds_out <- NULL
+    list(calibrators = calibrators_out, thresholds = thresholds_out)
+  }
+
+  calibrators_nested <- NULL
+  resolved_thresholds_nested <- NULL
+  if (identical(task, "classification") && exists("n_classes", inherits = FALSE) && identical(n_classes, 2L)) {
+    oof_fit_res <- fit_oof_calibrators_and_thresholds(
+      models_list = models,
+      eng_names_map = engine_names,
+      resamp_res = resampling_results,
+      nested_res = nested_results,
+      truth_levels_bin = levels(train_data[[label]]),
+      threshold_spec = threshold_spec_resolved,
+      resampling_disabled_flag = identical(resampling_method, "none") && !custom_resamples
+    )
+    calibrators_nested <- oof_fit_res$calibrators
+    resolved_thresholds_nested <- oof_fit_res$thresholds
   }
 
   if (verbose) message("Evaluating models...")
@@ -1560,24 +2007,15 @@ fastml <- function(data = NULL,
                                                at_risk_threshold = at_risk_threshold,
                                                survival_metric_convention = survival_metric_convention,
                                                summaryFunction = summaryFunction,
-                                               multiclass_auc = multiclass_auc)
-  performance <- eval_output$performance
+                                               multiclass_auc = multiclass_auc,
+                                               calibrators = calibrators_nested,
+                                               resolved_thresholds = resolved_thresholds_nested)
+  performance_raw <- eval_output$performance
   predictions <- eval_output$predictions
 
-  # Unwrap single-engine performance entries for easier access.
-  performance <- lapply(performance, function(entry) {
-    if (is.list(entry) && !inherits(entry, "data.frame") && length(entry) == 1) {
-      single <- entry[[1]]
-      if (inherits(single, "data.frame")) {
-        return(single)
-      }
-    }
-    entry
-  })
-
-  # metric_values <- sapply(performance, function(x) x %>% filter(.metric == metric) %>% pull(.estimate))
-
   # Build a normalized performance list and align model names as "algorithm (engine)"
+  # BEFORE unwrapping single-engine lists so surviving engines in multi-engine
+  # requests retain their exact engine names.
   combined_performance  <- list()
   model_map <- list()
   display_algo <- function(algo, task) {
@@ -1587,15 +2025,15 @@ fastml <- function(data = NULL,
     }
     algo
   }
-  for (alg in names(performance)) {
-    perf_alg <- performance[[alg]]
+  for (alg in names(performance_raw)) {
+    perf_alg <- performance_raw[[alg]]
     # Case 1: nested by engine (list of tibbles)
     if (is.list(perf_alg) && !inherits(perf_alg, "data.frame")) {
       for (eng in names(perf_alg)) {
         combined_name <- paste0(display_algo(alg, task), " (", eng, ")")
         combined_performance[[combined_name]] <- perf_alg[[eng]]
         # Map corresponding model
-        if (is.list(models[[alg]]) && !inherits(models[[alg]], "workflow") && !inherits(models[[alg]], "tune_results")) {
+        if (is.list(models[[alg]]) && !inherits(models[[alg]], c("workflow", "tune_results", "fastml_native_survival", "model_fit"))) {
           model_map[[combined_name]] <- models[[alg]][[eng]]
         } else {
           model_map[[combined_name]] <- models[[alg]]
@@ -1626,6 +2064,22 @@ fastml <- function(data = NULL,
       }
     }
   }
+
+  # Unwrap single-engine performance entries for easier access, preserving
+  # engine-keyed lists when multiple engines were requested for an algorithm.
+  performance <- stats::setNames(lapply(names(performance_raw), function(alg) {
+    entry <- performance_raw[[alg]]
+    requested_multi <- is.list(algorithm_engines) &&
+      !is.null(algorithm_engines[[alg]]) &&
+      length(algorithm_engines[[alg]]) > 1L
+    if (!requested_multi && is.list(entry) && !inherits(entry, "data.frame") && length(entry) == 1L) {
+      single <- entry[[1]]
+      if (inherits(single, "data.frame")) {
+        return(single)
+      }
+    }
+    entry
+  }), names(performance_raw))
 
   survival_brier_times <- NULL
   survival_t_max <- NULL
@@ -1708,6 +2162,100 @@ fastml <- function(data = NULL,
       }
     }
     nested_results <- nested_named
+  }
+
+  oof_predictions <- list()
+  for (nm in names(models)) {
+    oof_entry <- NULL
+    if (!is.null(resampling_results) && !is.null(resampling_results[[nm]]) &&
+        is.list(resampling_results[[nm]]) && !is.null(resampling_results[[nm]]$oof_predictions)) {
+      oof_entry <- resampling_results[[nm]]$oof_predictions
+    } else if (!is.null(nested_results) && !is.null(nested_results[[nm]]) &&
+               is.list(nested_results[[nm]]) && !is.null(nested_results[[nm]]$oof_predictions)) {
+      oof_entry <- nested_results[[nm]]$oof_predictions
+    }
+    if (!is.null(oof_entry)) {
+      oof_predictions[[nm]] <- oof_entry
+    }
+  }
+  if (length(oof_predictions) == 0) {
+    oof_predictions <- NULL
+  }
+
+  calibrators_named <- NULL
+  if (!is.null(calibrators_nested)) {
+    calibrators_named <- list()
+    for (alg in names(calibrators_nested)) {
+      alg_cal <- calibrators_nested[[alg]]
+      if (is.list(alg_cal) && !inherits(alg_cal, "fastml_calibrator")) {
+        for (eng in names(alg_cal)) {
+          combined_name <- paste0(display_algo(alg, task), " (", eng, ")")
+          calibrators_named[[combined_name]] <- alg_cal[[eng]]
+        }
+      } else if (inherits(alg_cal, "fastml_calibrator")) {
+        eng_candidates <- tryCatch(engine_names[[alg]], error = function(e) NULL)
+        eng <- if (!is.null(eng_candidates) && length(eng_candidates) >= 1 && !is.na(eng_candidates[1])) {
+          eng_candidates[1]
+        } else {
+          tryCatch(get_default_engine(alg, task), error = function(e) "unknown")
+        }
+        combined_name <- paste0(display_algo(alg, task), " (", eng, ")")
+        calibrators_named[[combined_name]] <- alg_cal
+      }
+    }
+    if (length(calibrators_named) == 0) {
+      calibrators_named <- NULL
+    }
+  }
+
+  resolved_thresholds_flat <- list()
+  if (!is.null(resolved_thresholds_nested)) {
+    for (alg in names(resolved_thresholds_nested)) {
+      alg_thr <- resolved_thresholds_nested[[alg]]
+      if (is.list(alg_thr) && is.null(alg_thr$value)) {
+        for (eng in names(alg_thr)) {
+          combined_name <- paste0(display_algo(alg, task), " (", eng, ")")
+          resolved_thresholds_flat[[combined_name]] <- alg_thr[[eng]]
+        }
+      } else if (!is.null(alg_thr$value)) {
+        eng_candidates <- tryCatch(engine_names[[alg]], error = function(e) NULL)
+        eng <- if (!is.null(eng_candidates) && length(eng_candidates) >= 1 && !is.na(eng_candidates[1])) {
+          eng_candidates[1]
+        } else {
+          tryCatch(get_default_engine(alg, task), error = function(e) "unknown")
+        }
+        combined_name <- paste0(display_algo(alg, task), " (", eng, ")")
+        resolved_thresholds_flat[[combined_name]] <- alg_thr
+      }
+    }
+  }
+
+  class_thresholds_named <- NULL
+  if (identical(task, "classification") && exists("n_classes", inherits = FALSE) && identical(n_classes, 2L)) {
+    class_thresholds_named <- list()
+    for (nm in names(combined_performance)) {
+      perf_df <- combined_performance[[nm]]
+      thr_val <- attr(perf_df, "class_threshold")
+      if (!is.null(thr_val) && is.finite(thr_val)) {
+        flat_entry <- resolved_thresholds_flat[[nm]]
+        raw_val <- if (!is.null(flat_entry) && !is.null(flat_entry$raw_value) && is.finite(flat_entry$raw_value)) {
+          as.numeric(flat_entry$raw_value)
+        } else if (identical(calibrate_probs, "none")) {
+          as.numeric(thr_val)
+        } else {
+          NA_real_
+        }
+        class_thresholds_named[[nm]] <- list(
+          value = as.numeric(thr_val),
+          raw_value = raw_val,
+          metric = attr(perf_df, "class_threshold_metric") %||% NA_character_,
+          source = attr(perf_df, "class_threshold_source") %||% NA_character_
+        )
+      }
+    }
+    if (length(class_thresholds_named) == 0) {
+      class_thresholds_named <- NULL
+    }
   }
 
 
@@ -1836,17 +2384,27 @@ fastml <- function(data = NULL,
   # model_names <- get_model_engine_names(models)
   # best_model_name <- model_names[model_names %in% best_model_idx]
 
-  # Split each compound name into algorithm and engine parts
+  # Split each compound display name into canonical algorithm and engine parts,
+  # handling display aliases that contain parenthesized qualifiers such as
+  # "xgboost (AFT) (aft)" and "rand_forest (censored) (aorsf)".
+  canonical_algo_from_display <- function(alg_disp) {
+    if (identical(alg_disp, "xgboost (AFT)")) return("xgboost_aft")
+    if (identical(alg_disp, "rand_forest (censored)")) return("rand_forest_survival")
+    alg_disp
+  }
   best_model_components <- lapply(best_model_idx, function(x) {
-    parts <- strsplit(x, " \\(")[[1]]
-    algo <- parts[1]
-    engine <- gsub("\\)", "", parts[2])
-    list(algo = algo, engine = engine)
+    m <- regexec("^(.+) \\(([^()]+)\\)$", x)
+    parts <- regmatches(x, m)[[1]]
+    if (length(parts) == 3L) {
+      list(algo = canonical_algo_from_display(parts[2]), engine = parts[3])
+    } else {
+      list(algo = canonical_algo_from_display(x), engine = NA_character_)
+    }
   })
 
-  # Build a named vector: names are the algorithm and values are the engine
-  best_model_name <- sapply(best_model_components, function(comp) comp$engine)
-  names(best_model_name) <- sapply(best_model_components, function(comp) comp$algo)
+  # Build a named vector: names are the canonical algorithm and values are the engine
+  best_model_name <- vapply(best_model_components, function(comp) as.character(comp$engine), character(1))
+  names(best_model_name) <- vapply(best_model_components, function(comp) as.character(comp$algo), character(1))
 
   if (verbose) {
     msg <- paste0(names(best_model_name), " (", best_model_name, ")", collapse = ", ")
@@ -1873,20 +2431,48 @@ fastml <- function(data = NULL,
       if (verbose) message(sprintf("Learning curve: using %.0f%% of training data", fraction * 100))
       set.seed(seed)
 
-      # Select training subset based on the fraction value
+      # Select training subset respecting temporal/group/strata structure when present
       sub_train <- if (fraction >= 1.0) {
         train_data
+      } else if (!is.null(block_col) && block_col %in% names(train_data)) {
+        n_target <- min(nrow(train_data), max(2L, as.integer(ceiling(fraction * nrow(train_data)))))
+        if (!is.null(group_cols) && all(group_cols %in% names(train_data))) {
+          cut_pt <- tryCatch(
+            fastml_grouped_time_cut(train_data, group_cols, n_target),
+            error = function(e) n_target
+          )
+          train_data[seq_len(cut_pt), , drop = FALSE]
+        } else {
+          train_data[seq_len(n_target), , drop = FALSE]
+        }
+      } else if (!is.null(group_cols) && all(group_cols %in% names(train_data))) {
+        grp_keys <- fastml_group_id(train_data, group_cols)
+        uniq_grps <- unique(grp_keys)
+        n_keep_grps <- max(1L, as.integer(round(fraction * length(uniq_grps))))
+        keep_grps <- sample(uniq_grps, size = min(n_keep_grps, length(uniq_grps)), replace = FALSE)
+        train_data[grp_keys %in% keep_grps, , drop = FALSE]
       } else {
-        sub_split <- rsample::initial_split(
-          train_data,
-          prop = fraction,
-          strata = if (task == "classification") label else NULL
+        split_strata <- if (task == "classification") {
+          label
+        } else if (task == "survival" && !is.null(strata_cols) &&
+                   length(strata_cols) == 1L && strata_cols %in% names(train_data)) {
+          strata_cols
+        } else {
+          NULL
+        }
+        sub_split <- tryCatch(
+          rsample::initial_split(train_data, prop = fraction, strata = split_strata),
+          error = function(e) rsample::initial_split(train_data, prop = fraction)
         )
         rsample::training(sub_split)
       }
 
       n_sub <- nrow(sub_train)
       if (is.null(n_sub) || n_sub < 2) {
+        return(data.frame(Fraction = fraction, Performance = NA_real_))
+      }
+      if (identical(task, "classification") &&
+          length(unique(droplevels(as.factor(sub_train[[label]])))) < 2L) {
         return(data.frame(Fraction = fraction, Performance = NA_real_))
       }
 
@@ -1913,13 +2499,45 @@ fastml <- function(data = NULL,
       outer_adjusted <- FALSE
       resampling_disabled <- FALSE
       if (!is.null(resampling_method)) {
-        if (resampling_method %in% c("cv", "repeatedcv", "grouped_cv", "nested_cv")) {
+        if (resampling_method %in% c("cv", "repeatedcv")) {
           sub_folds <- adjust_folds(n_sub, folds)
           folds_adjusted <- !is.null(folds) && !is.na(sub_folds) &&
             !identical(as.integer(folds), as.integer(sub_folds))
-        }
-        if (resampling_method == "nested_cv") {
-          sub_outer_folds <- adjust_folds(n_sub, outer_folds)
+        } else if (resampling_method == "grouped_cv" && !is.null(group_cols) &&
+                   all(group_cols %in% names(sub_train))) {
+          n_sub_groups <- length(unique(fastml_group_id(sub_train, group_cols)))
+          if (n_sub_groups < 2L) {
+            sub_folds <- NA_integer_
+          } else {
+            sub_folds <- max(2L, min(as.integer(folds), n_sub_groups))
+            folds_adjusted <- !identical(as.integer(folds), as.integer(sub_folds))
+          }
+        } else if (resampling_method == "blocked_cv" && !is.null(block_size)) {
+          n_sub_blocks <- length(unique(ceiling(seq_len(n_sub) / block_size)))
+          if (n_sub_blocks < 2L) {
+            sub_resampling_method <- "none"
+            resampling_disabled <- TRUE
+          } else {
+            sub_folds <- max(2L, min(as.integer(folds), n_sub_blocks))
+            folds_adjusted <- !identical(as.integer(folds), as.integer(sub_folds))
+          }
+        } else if (resampling_method == "rolling_origin" &&
+                   !is.null(initial_window) && !is.null(assess_window)) {
+          if (n_sub < initial_window + assess_window) {
+            sub_resampling_method <- "none"
+            resampling_disabled <- TRUE
+          }
+        } else if (resampling_method == "nested_cv") {
+          if (!is.null(group_cols) && all(group_cols %in% names(sub_train))) {
+            n_sub_groups <- length(unique(fastml_group_id(sub_train, group_cols)))
+            sub_folds <- if (n_sub_groups < 2L) NA_integer_ else max(2L, min(as.integer(folds), n_sub_groups))
+            sub_outer_folds <- if (n_sub_groups < 2L) NA_integer_ else max(2L, min(as.integer(outer_folds), n_sub_groups))
+          } else {
+            sub_folds <- adjust_folds(n_sub, folds)
+            sub_outer_folds <- adjust_folds(n_sub, outer_folds)
+          }
+          folds_adjusted <- !is.null(folds) && !is.na(sub_folds) &&
+            !identical(as.integer(folds), as.integer(sub_folds))
           outer_adjusted <- !is.null(outer_folds) && !is.na(sub_outer_folds) &&
             !identical(as.integer(outer_folds), as.integer(sub_outer_folds))
         }
@@ -1977,13 +2595,14 @@ fastml <- function(data = NULL,
           folds = sub_folds,
           repeats = repeats,
           group_cols = group_cols,
+          strata_cols = strata_cols,
           block_col = block_col,
           block_size = block_size,
           initial_window = initial_window,
           assess_window = assess_window,
           skip = skip,
           outer_folds = sub_outer_folds,
-          resamples = resamples,
+          resamples = if (fraction < 1.0) NULL else resamples,
           tune_params = tune_params,
           engine_params = engine_params,
           metric = metric,
@@ -2004,6 +2623,7 @@ fastml <- function(data = NULL,
           engine_threads = engine_threads,
           verbose = verbose,
           event_class = event_class,
+          class_threshold = class_threshold,
           start_col = start_col,
           time_col = time_col,
           status_col = status_col,
@@ -2016,7 +2636,24 @@ fastml <- function(data = NULL,
         warning = fastml_muffle_foreach_warning
       )
 
-
+      sub_calibrators <- NULL
+      sub_thresholds <- NULL
+      if (identical(task, "classification") && exists("n_classes", inherits = FALSE) && identical(n_classes, 2L)) {
+        sub_resamp <- attr(sub_models, "guarded_resampling")
+        sub_nested <- attr(sub_models, "nested_cv_results")
+        sub_eng_names <- get_engine_names(sub_models)
+        sub_oof_res <- suppressWarnings(fit_oof_calibrators_and_thresholds(
+          models_list = sub_models,
+          eng_names_map = sub_eng_names,
+          resamp_res = sub_resamp,
+          nested_res = sub_nested,
+          truth_levels_bin = levels(sub_train[[label]]),
+          threshold_spec = threshold_spec_resolved,
+          resampling_disabled_flag = identical(sub_resampling_method, "none") && !(fraction >= 1.0 && custom_resamples)
+        ))
+        sub_calibrators <- sub_oof_res$calibrators
+        sub_thresholds <- sub_oof_res$thresholds
+      }
 
       # Evaluate models on the subset
       sub_eval <- evaluate_models(
@@ -2037,7 +2674,10 @@ fastml <- function(data = NULL,
         bootstrap_seed = bootstrap_seed,
         at_risk_threshold = at_risk_threshold,
         survival_metric_convention = survival_metric_convention,
-        multiclass_auc = multiclass_auc
+        summaryFunction = summaryFunction,
+        multiclass_auc = multiclass_auc,
+        calibrators = sub_calibrators,
+        resolved_thresholds = sub_thresholds
       )
 
 
@@ -2109,6 +2749,7 @@ fastml <- function(data = NULL,
     best_model_name = best_model_name,
     performance = performance,
     predictions = predictions,
+    oof_predictions = oof_predictions,
     preprocessor = trained_recipe,
     raw_train_data = raw_train_data,
     processed_train_data = processed_train_data,
@@ -2119,6 +2760,9 @@ fastml <- function(data = NULL,
     models = models,
     metric = metric,
     class_threshold = class_threshold,
+    class_thresholds = class_thresholds_named,
+    calibrate_probs = calibrate_probs,
+    calibrators = calibrators_named,
     multiclass_auc = multiclass_auc,
     selection = list(source = selection_source, metric = metric),
     positive_class = positive_class,

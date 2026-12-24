@@ -278,20 +278,23 @@ test_that("check for supported algorithms", {
 })
 
 test_that("variables successfuly excluded", {
+  iris_bin <- iris[iris$Species != "setosa", ]
+  iris_bin$Species <- droplevels(iris_bin$Species)
+
   expect_error({
     fastml(
-      data = iris,
+      data = iris_bin,
       label = "Species",
-      algorithms = c("rand_forest"),
+      algorithms = c("logistic_reg"),
       exclude = "Species"
     )
   })
 
   expect_warning({
     fastml(
-      data = iris,
+      data = iris_bin,
       label = "Species",
-      algorithms = c("rand_forest"),
+      algorithms = c("logistic_reg"),
       exclude = c("Sepal.Length", "unknown")
     )
   })

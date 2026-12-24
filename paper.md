@@ -37,10 +37,14 @@ bibliography: paper.bib
 Preprocessing leakage happens when a data-dependent transformation, such as
 scaling, imputation, class rebalancing or feature construction, is estimated on
 the whole dataset before resampling. Each fold's held-out observations have then
-already influenced the data the model trains on, and the performance estimate
-that follows is optimistic [@kaufman2012leakage]. This happens even for
-transformations that never touch the outcome labels
-[@moscovich2022preprocessing]. Leakage more broadly is widespread. One survey of
+already influenced the data the model trains on, compromising the validity of
+the resulting performance estimate [@kaufman2012leakage]. Although leakage often
+inflates apparent performance—particularly when outcome labels inform the
+transformation—@moscovich2022preprocessing showed that unsupervised
+preprocessing outside resampling can bias cross-validation estimates in either
+direction (positively or negatively), depending on the data-generating
+mechanism, the learning algorithm and the cross-validation scheme. Leakage more
+broadly is widespread. One survey of
 machine-learning-based science found it in 294 papers across seventeen fields
 [@kapoor2023leakage], and in connectome-based neuroimaging, leakage through
 feature selection has been shown to inflate prediction performance substantially
@@ -119,16 +123,26 @@ specification on the analysis data $D^{(k)}_{\text{analysis}}$ alone, applies
 that fold-trained specification to both $D^{(k)}_{\text{analysis}}$ and
 $D^{(k)}_{\text{assess}}$, and only then fits and evaluates the model. The
 assessment set is never used to estimate the transformation, only to be
-transformed by it. Tuning runs inside the same loop, so hyperparameter selection
-inherits the separation instead of undermining it.
+transformed by it. By default (`use_default_tuning = FALSE`), models are fitted
+with fixed default hyperparameters so that resampling evaluates candidate
+algorithms directly. Hyperparameter tuning runs only when the user sets
+`use_default_tuning = TRUE` or provides explicit candidate values via
+`tune_params` (with `tuning_strategy` not set to `"none"`), and executes inside
+the same guarded resampling loop so that hyperparameter selection inherits
+fold-local preprocessing instead of undermining it. Under ordinary
+cross-validation, the same resamples are used for both hyperparameter selection
+and cross-validated scoring, whereas `nested_cv` isolates tuning within inner
+folds and reserves outer folds strictly for performance assessment, mitigating
+the selection bias that arises when one set of folds serves both roles
+[@varma2006bias].
 
 ![Where preprocessing is estimated. **(A)** Estimating a data-dependent
 transformation on the whole dataset before resampling lets each fold's assessment
-observations influence the data the model trains on, so the resulting score is
-optimistic. **(B)** The guarded path that `fastml` follows. The transformation is
-re-estimated from each fold's analysis part alone and then applied to both parts,
-so the assessment part is only ever transformed, never used to estimate the
-transformation itself.\label{fig:placement}](paper-figures/preprocessing-placement.png)
+observations influence the data the model trains on, biasing the resulting
+performance estimate. **(B)** The guarded path that `fastml` follows. The
+transformation is re-estimated from each fold's analysis part alone and then
+applied to both parts, so the assessment part is only ever transformed, never
+used to estimate the transformation itself.\label{fig:placement}](paper-figures/preprocessing-placement.png)
 
 The second design consideration concerned which requests the software should reject.
 Fold-local preprocessing addresses one source of leakage, but valid evaluation also
@@ -145,10 +159,25 @@ ordering variable.
 
 The initial holdout split follows the same principles. When `data` and
 `test_size` are supplied together, the split is determined by the dependence
-structure the user has declared. If grouping columns are provided, entire groups
-are assigned to the holdout set. If an ordering column is provided, the final
-proportion of observations in temporal order is held out. Otherwise, the package
-uses a random row-wise split, stratified by the outcome for classification. This
+structure the user has declared. If grouping columns (`group_cols`) are
+provided, entire groups are assigned to the holdout set. If an ordering column
+(`block_col`) is provided, the final proportion of observations in temporal
+order is held out. When both `group_cols` and `block_col` are supplied—as in
+longitudinal or repeated-measures data—`fastml` enforces both restrictions
+simultaneously on the initial holdout split: after verifying that the data are
+sorted by `block_col`, it searches for an interior cut point closest to
+`test_size` that no group's observed time span crosses, keeping every group
+intact on one side of the temporal boundary. If groups are interleaved in time
+such that every candidate interior cut would place at least one group on both
+sides (for example, when the same individuals are observed across the full study
+period), no admissible partition exists and `fastml` stops with an error rather
+than silently relaxing either constraint, directing the user to supply a
+pre-split `train_data`/`test_data` pair or prioritise one restriction. Within
+the resampling loop itself, the built-in splitters enforce either grouping
+(`grouped_cv`) or temporal order (`blocked_cv`, `rolling_origin`) individually,
+while custom `resamples` can be supplied when a study requires bespoke joint
+folds. When neither `group_cols` nor `block_col` is given, the package uses a
+random row-wise split, stratified by the outcome for classification. This
 ensures that grouped cross-validation is never combined with a row-wise holdout.
 
 # Core functionality
@@ -157,12 +186,8 @@ A single `fastml()` call trains and compares models from 15 classification, 14
 regression and 11 survival model families, mostly through established engines in
 the `tidymodels` ecosystem. The package supports seven resampling designs:
 ordinary and repeated cross-validation (`cv`, `repeatedcv`), the bootstrap
-(`boot`), `grouped_cv`, `blocked_cv`, `rolling_origin` and `nested_cv`. The
-`none` option provides holdout evaluation without resampling. Grouped, blocked
-and rolling designs accommodate dependent data, whereas nested
-cross-validation separates hyperparameter selection from performance estimation.
-This separation reduces the selection bias that arises when the same folds are
-used for both purposes [@varma2006bias].
+(`boot`), `grouped_cv`, `blocked_cv`, `rolling_origin` and `nested_cv`, while
+the `none` option provides holdout evaluation without resampling.
 
 Survival modelling is supported through both `parsnip`-compatible engines and
 native implementations. The latter include the XGBoost accelerated failure time

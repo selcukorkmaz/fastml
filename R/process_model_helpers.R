@@ -191,9 +191,10 @@ compute_uno_c_index <- function(train_time,
     w_i <- 1 / (G_vec[ii]^2)
     if (!is.finite(w_i) || w_i <= 0)
       next
-    later <- which(time_val > time_val[ii] &
-                     time_val <= tau & is.finite(G_vec))
-    later <- later[G_vec[later] > 0]
+    # Uno et al. (2011): tau truncation and IPCW weight G(T_i)^(-2) apply only
+    # to the index event i; any subject j with T_j > T_i (including T_j > tau)
+    # forms a comparable pair.
+    later <- which(time_val > time_val[ii])
     if (length(later) == 0)
       next
     denominator <- denominator + w_i * length(later)
@@ -691,6 +692,32 @@ build_survfit_matrix <- function(fit_obj, eval_times, n_obs) {
     }
     return(res)
   }
+  if (!is.matrix(surv_vals) && is.numeric(surv_vals) &&
+      !is.null(fit_obj$strata) && length(fit_obj$strata) > 0L &&
+      sum(fit_obj$strata) == length(surv_vals)) {
+    strata_counts <- as.integer(fit_obj$strata)
+    n_curves <- length(strata_counts)
+    ends <- cumsum(strata_counts)
+    starts <- ends - strata_counts + 1L
+    res <- matrix(NA_real_, nrow = n_curves, ncol = length(eval_times))
+    for (j in seq_len(n_curves)) {
+      if (strata_counts[j] > 0L) {
+        idx <- starts[j]:ends[j]
+        res[j, ] <- align_survival_curve(surv_times[idx], surv_vals[idx], eval_times)
+      }
+    }
+    if (n_curves != n_obs) {
+      if (n_curves == 1L && n_obs > 1L) {
+        res <- matrix(res[1, ], nrow = n_obs, ncol = length(eval_times), byrow = TRUE)
+      } else {
+        res <- res[seq_len(min(n_curves, n_obs)), , drop = FALSE]
+        if (n_curves < n_obs) {
+          res <- rbind(res, matrix(NA_real_, nrow = n_obs - n_curves, ncol = length(eval_times)))
+        }
+      }
+    }
+    return(res)
+  }
   if (is.numeric(surv_vals)) {
     curve <- align_survival_curve(surv_times, surv_vals, eval_times)
     return(matrix(
@@ -700,6 +727,49 @@ build_survfit_matrix <- function(fit_obj, eval_times, n_obs) {
     ))
   }
   NULL
+}
+
+fastml_coxph_survfit_matrix <- function(fit_obj, newdata, eval_times, n_obs) {
+  if (is.null(eval_times) || length(eval_times) == 0L || n_obs <= 0L) {
+    return(matrix(NA_real_, nrow = max(0L, n_obs), ncol = length(eval_times)))
+  }
+  out <- matrix(NA_real_, nrow = n_obs, ncol = length(eval_times))
+  if (is.null(newdata) || !is.data.frame(newdata) || nrow(newdata) != n_obs) {
+    sf <- tryCatch(survival::survfit(fit_obj, newdata = newdata), error = function(e) NULL)
+    mat <- build_survfit_matrix(sf, eval_times, n_obs)
+    return(if (!is.null(mat)) mat else out)
+  }
+  tt <- tryCatch(stats::delete.response(stats::terms(fit_obj)), error = function(e) NULL)
+  valid_rows <- rep(TRUE, n_obs)
+  if (!is.null(tt)) {
+    mf <- tryCatch(
+      stats::model.frame(
+        tt,
+        data = newdata,
+        na.action = stats::na.pass,
+        xlev = fit_obj$xlevels
+      ),
+      error = function(e) NULL
+    )
+    if (!is.null(mf) && nrow(mf) == n_obs) {
+      valid_rows <- stats::complete.cases(mf)
+    }
+  }
+  if (!any(valid_rows)) {
+    return(out)
+  }
+  sub_nd <- newdata[valid_rows, , drop = FALSE]
+  sf <- tryCatch(survival::survfit(fit_obj, newdata = sub_nd), error = function(e) NULL)
+  if (is.null(sf)) {
+    return(out)
+  }
+  sub_mat <- build_survfit_matrix(sf, eval_times, sum(valid_rows))
+  if (!is.null(sub_mat) &&
+      nrow(sub_mat) == sum(valid_rows) &&
+      ncol(sub_mat) == length(eval_times)) {
+    out[valid_rows, ] <- sub_mat
+  }
+  out
 }
 
 #' Extract survreg Linear Predictor and Scale
@@ -1068,8 +1138,9 @@ convert_survival_predictions <- function(pred_obj, eval_times, n_obs) {
 #' @param censor_eval_fn A function (from \code{create_censor_eval}) that
 #'   evaluates the censoring survival function \eqn{G(t)}.
 #' @param normalize_by Character string specifying how to normalize Brier
-#'   scores. Use \code{"non_missing"} (default) to divide by the number of
-#'   non-missing contributions or \code{"n"} to divide by the total sample size.
+#'   scores. Use \code{"n"} (default, Graf's IPCW estimator) to divide by the
+#'   number of evaluable subjects, or \code{"non_missing"} to divide only by
+#'   subjects with non-zero IPCW weight.
 #' @param include_zero Logical; if \code{TRUE}, integrates from time 0 with a
 #'   Brier score of 0 when the evaluation grid starts after 0.
 #'
@@ -1085,7 +1156,7 @@ compute_ibrier <- function(eval_times,
                            status_vec,
                            tau,
                            censor_eval_fn,
-                           normalize_by = c("non_missing", "n"),
+                           normalize_by = c("n", "non_missing"),
                            include_zero = TRUE) {
   normalize_by <- match.arg(normalize_by)
   include_zero <- isTRUE(include_zero)
@@ -1153,7 +1224,14 @@ compute_ibrier <- function(eval_times,
   denom_counts <- colSums(!is.na(weighted))
   bs_t <- colSums(weighted, na.rm = TRUE)
   if (normalize_by == "n") {
-    bs_t <- bs_t / n
+    # Graf et al. (1999) IPCW Brier score divides by n (all subjects with finite
+    # time and survival predictions; subjects censored before t contribute 0).
+    # Require at least one subject with positive IPCW weight so a horizon where
+    # 100% of subjects were censored prior to t reports NA rather than 0.
+    n_eval <- colSums(is.finite(surv_mat) & is.finite(time_vec))
+    valid_cols <- n_eval > 0 & denom_counts > 0
+    bs_t[valid_cols] <- bs_t[valid_cols] / n_eval[valid_cols]
+    bs_t[!valid_cols] <- NA_real_
   } else if (length(denom_counts) == length(bs_t)) {
     valid_cols <- denom_counts > 0
     bs_t[valid_cols] <- bs_t[valid_cols] / denom_counts[valid_cols]
@@ -1240,10 +1318,40 @@ fastml_align_prob_matrix <- function(prob_mat, prob_cols, truth_levels) {
   if (is.null(prob_mat) || length(prob_cols) == 0 || length(truth_levels) == 0) {
     return(NULL)
   }
-  prob_labels <- sub("^\\.pred_p", "", sub("^\\.pred_", "", prob_cols))
-  prob_norm <- fastml_normalize_class_name(make.names(prob_labels))
-  truth_norm <- fastml_normalize_class_name(make.names(truth_levels))
-  match_idx <- match(truth_norm, prob_norm)
+  truth_chr <- as.character(truth_levels)
+  prob_labels <- sub("^\\.pred_", "", prob_cols)
+  if (all(grepl("^\\.pred_p", prob_cols))) {
+    alt_labels <- sub("^\\.pred_p", "", prob_cols)
+    alt_exact <- match(truth_chr, alt_labels)
+    if (any(is.na(alt_exact))) {
+      alt_exact <- match(make.names(truth_chr), make.names(alt_labels))
+    }
+    if (!any(is.na(alt_exact))) {
+      prob_labels <- alt_labels
+    } else {
+      alt_norm_t <- fastml_normalize_class_name(make.names(truth_chr))
+      alt_norm_p <- fastml_normalize_class_name(make.names(alt_labels))
+      if (!anyDuplicated(alt_norm_t) && !anyDuplicated(alt_norm_p)) {
+        alt_match <- match(alt_norm_t, alt_norm_p)
+        if (!any(is.na(alt_match))) {
+          prob_labels <- alt_labels
+        }
+      }
+    }
+  }
+  # Always try exact case-sensitive matches first so class names differing only
+  # by case (e.g. "A" and "a") never collide onto the same column.
+  match_idx <- match(truth_chr, prob_labels)
+  if (any(is.na(match_idx))) {
+    match_idx <- match(make.names(truth_chr), make.names(prob_labels))
+  }
+  if (any(is.na(match_idx))) {
+    prob_norm <- fastml_normalize_class_name(make.names(prob_labels))
+    truth_norm <- fastml_normalize_class_name(make.names(truth_chr))
+    if (!anyDuplicated(truth_norm) && !anyDuplicated(prob_norm)) {
+      match_idx <- match(truth_norm, prob_norm)
+    }
+  }
   if (any(is.na(match_idx))) {
     return(NULL)
   }
@@ -1628,11 +1736,23 @@ fastml_resolve_binary_prob_column <- function(prob_cols,
     return(result)
   }
 
-  prob_levels <- sub("^\\.pred_p", "", sub("^\\.pred_", "", prob_cols))
+  prob_levels <- sub("^\\.pred_", "", prob_cols)
   prob_levels_norm <- fastml_normalize_class_name(make.names(prob_levels))
+  truth_levels_norm <- fastml_normalize_class_name(make.names(truth_levels))
   candidate_norm <- fastml_normalize_class_name(make.names(candidate_levels))
-  match_idx <- match(candidate_norm, prob_levels_norm)
-  match_idx <- match_idx[!is.na(match_idx)][1]
+  match_idx <- NA_integer_
+  if (!anyDuplicated(truth_levels_norm) && !anyDuplicated(prob_levels_norm)) {
+    match_idx <- match(candidate_norm, prob_levels_norm)
+    match_idx <- match_idx[!is.na(match_idx)][1]
+  }
+  if (is.na(match_idx) && any(grepl("^\\.pred_p", prob_cols))) {
+    alt_levels <- sub("^\\.pred_p", "", prob_cols)
+    alt_norm <- fastml_normalize_class_name(make.names(alt_levels))
+    if (!anyDuplicated(truth_levels_norm) && !anyDuplicated(alt_norm)) {
+      match_idx <- match(candidate_norm, alt_norm)
+      match_idx <- match_idx[!is.na(match_idx)][1]
+    }
+  }
   if (!is.na(match_idx)) {
     result$prob_col <- prob_cols[match_idx]
     return(result)
@@ -1872,6 +1992,37 @@ fastml_configured_roc_auc <- function(multiclass_auc, event_class = NULL) {
           allow_fallback = FALSE
         )
         prob_col <- prob_meta$prob_col
+        # yardstick::metric_set() forwards only the first level's `.pred_*`
+        # column via `...` for binary metrics. When event_class == "second",
+        # look across all numeric `.pred_*` columns in `data` so the second
+        # level's probability column is resolved instead of inverting or returning NA.
+        if ((is.null(prob_col) || !(prob_col %in% prob_cols)) && identical(event_use, "second")) {
+          all_pred_cols <- setdiff(grep("^\\.pred_", names(data), value = TRUE), ".pred_class")
+          all_pred_cols <- all_pred_cols[vapply(data[all_pred_cols], is.numeric, logical(1))]
+          if (length(all_pred_cols) > 0L) {
+            prob_meta_all <- fastml_resolve_binary_prob_column(
+              all_pred_cols,
+              truth_levels,
+              event_use,
+              allow_fallback = FALSE
+            )
+            if (!is.null(prob_meta_all$prob_col) && prob_meta_all$prob_col %in% all_pred_cols) {
+              prob_col <- prob_meta_all$prob_col
+              prob_cols <- all_pred_cols
+            }
+          }
+        }
+        # If the caller explicitly passed a single probability column (e.g. direct
+        # call with a specific column under event_class = "first"), honour it.
+        if (is.null(prob_col) || !(prob_col %in% prob_cols)) {
+          prob_meta_fb <- fastml_resolve_binary_prob_column(
+            prob_cols,
+            truth_levels,
+            event_use,
+            allow_fallback = TRUE
+          )
+          prob_col <- prob_meta_fb$prob_col
+        }
         if (is.null(prob_col) || !prob_col %in% prob_cols) {
           return(na_result(estimator))
         }
@@ -1985,6 +2136,13 @@ fastml_configured_logloss <- function(event_class = NULL) {
       truth_vec <- data[[truth_col]]
       dots <- rlang::enquos(...)
       prob_cols <- fastml_prob_cols_from_dots(data, dots)
+      if (length(fastml_truth_levels(truth_vec)) == 2L && length(prob_cols) < 2L) {
+        all_pred_cols <- setdiff(grep("^\\.pred_", names(data), value = TRUE), ".pred_class")
+        all_pred_cols <- all_pred_cols[vapply(data[all_pred_cols], is.numeric, logical(1))]
+        if (length(all_pred_cols) >= 2L) {
+          prob_cols <- all_pred_cols
+        }
+      }
       prob_info <- fastml_prepare_prob_matrix(data, prob_cols)
       if (is.null(prob_info)) {
         estimate <- NA_real_
@@ -2048,6 +2206,13 @@ fastml_configured_brier_score <- function(event_class = NULL) {
       truth_vec <- data[[truth_col]]
       dots <- rlang::enquos(...)
       prob_cols <- fastml_prob_cols_from_dots(data, dots)
+      if (length(fastml_truth_levels(truth_vec)) == 2L && length(prob_cols) < 2L) {
+        all_pred_cols <- setdiff(grep("^\\.pred_", names(data), value = TRUE), ".pred_class")
+        all_pred_cols <- all_pred_cols[vapply(data[all_pred_cols], is.numeric, logical(1))]
+        if (length(all_pred_cols) >= 2L) {
+          prob_cols <- all_pred_cols
+        }
+      }
       prob_info <- fastml_prepare_prob_matrix(data, prob_cols)
       if (is.null(prob_info)) {
         estimate <- NA_real_
@@ -2111,6 +2276,13 @@ fastml_configured_ece <- function(event_class = NULL) {
       truth_vec <- data[[truth_col]]
       dots <- rlang::enquos(...)
       prob_cols <- fastml_prob_cols_from_dots(data, dots)
+      if (length(fastml_truth_levels(truth_vec)) == 2L && length(prob_cols) < 2L) {
+        all_pred_cols <- setdiff(grep("^\\.pred_", names(data), value = TRUE), ".pred_class")
+        all_pred_cols <- all_pred_cols[vapply(data[all_pred_cols], is.numeric, logical(1))]
+        if (length(all_pred_cols) >= 2L) {
+          prob_cols <- all_pred_cols
+        }
+      }
       prob_info <- fastml_prepare_prob_matrix(data, prob_cols)
       if (is.null(prob_info)) {
         estimate <- NA_real_

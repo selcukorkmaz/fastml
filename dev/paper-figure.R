@@ -71,7 +71,7 @@ draw_figure <- function(path) {
   node(xA_l, L5, w_col, "Analysis part\nof fold k")
   node(xA_r, L5, w_col, "Assessment part\nof fold k")
   node(xA, L6, w_wide_A, "Fit on analysis, score on assessment")
-  node(xA, L7, w_wide_A, "Optimistically biased estimate")
+  node(xA, L7, w_wide_A, "Biased performance estimate")
 
   down(xA, L1, L2); down(xA, L2, L3); down(xA, L3, L4)
   branch(xA, L4, xA_l, xA_r, L5)

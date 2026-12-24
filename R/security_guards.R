@@ -41,6 +41,19 @@ fastml_env_inherits_global <- function(env) {
     if (identical(current, .GlobalEnv)) {
       return(TRUE)
     }
+    # Stop before crossing into package namespaces or base: in R every
+    # namespace's import chain eventually reaches baseNamespace -> .GlobalEnv,
+    # which would falsely flag ordinary package functions like stats::median.
+    if (isNamespace(current) ||
+        identical(current, baseenv()) ||
+        identical(current, .BaseNamespaceEnv)) {
+      return(FALSE)
+    }
+    env_name <- attr(current, "name", exact = TRUE)
+    if (is.character(env_name) && length(env_name) == 1L &&
+        (grepl("^package:", env_name) || grepl("^imports:", env_name))) {
+      return(FALSE)
+    }
     parent <- tryCatch(parent.env(current), error = function(...) NULL)
     if (is.null(parent) || identical(parent, current)) {
       break
@@ -96,7 +109,10 @@ fastml_language_invokes_global_env <- function(expr) {
   FALSE
 }
 
-fastml_recipe_step_contains_external_reference <- function(step, depth = 0, max_depth = 6) {
+fastml_recipe_step_contains_external_reference <- function(step,
+                                                           depth = 0,
+                                                           max_depth = 6,
+                                                           recipe_vars = character()) {
   if (depth > max_depth) {
     return(FALSE)
   }
@@ -109,7 +125,9 @@ fastml_recipe_step_contains_external_reference <- function(step, depth = 0, max_
     if (fastml_env_inherits_global(environment(step))) {
       return(TRUE)
     }
-    return(fastml_recipe_step_contains_external_reference(body(step), depth + 1, max_depth))
+    return(fastml_recipe_step_contains_external_reference(
+      body(step), depth + 1, max_depth, recipe_vars = recipe_vars
+    ))
   }
 
   # Checked before the generic list branch below: data frames and tibbles are
@@ -123,7 +141,9 @@ fastml_recipe_step_contains_external_reference <- function(step, depth = 0, max_
 
   if (is.list(step)) {
     for (element in step) {
-      if (fastml_recipe_step_contains_external_reference(element, depth + 1, max_depth)) {
+      if (fastml_recipe_step_contains_external_reference(
+        element, depth + 1, max_depth, recipe_vars = recipe_vars
+      )) {
         return(TRUE)
       }
     }
@@ -132,8 +152,37 @@ fastml_recipe_step_contains_external_reference <- function(step, depth = 0, max_
 
   if (inherits(step, "quosure")) {
     expr <- tryCatch(rlang::quo_get_expr(step), error = function(...) NULL)
+    q_env <- tryCatch(rlang::quo_get_env(step), error = function(...) NULL)
     if (!is.null(expr)) {
-      return(fastml_recipe_step_contains_external_reference(expr, depth + 1, max_depth))
+      if (fastml_recipe_step_contains_external_reference(
+        expr, depth + 1, max_depth, recipe_vars = recipe_vars
+      )) {
+        return(TRUE)
+      }
+      # Detect user-authored quosures that dynamically fetch objects by name
+      # (e.g. get("global_df")) or reference an external data frame, tibble,
+      # matrix, or global numeric summary vector stored in the quosure's environment.
+      expr_calls <- tryCatch(all.names(expr, functions = TRUE), error = function(...) character())
+      if (any(expr_calls %in% c("get", "mget", "get0", "dynGet"))) {
+        return(TRUE)
+      }
+      if (is.environment(q_env) && !identical(q_env, emptyenv()) &&
+          !isNamespace(q_env) && !identical(q_env, baseenv()) &&
+          !identical(q_env, .BaseNamespaceEnv)) {
+        sym_vars <- setdiff(all.vars(expr), recipe_vars)
+        for (sv in sym_vars) {
+          if (exists(sv, envir = q_env, inherits = TRUE)) {
+            val <- tryCatch(get(sv, envir = q_env, inherits = TRUE), error = function(...) NULL)
+            if (is.data.frame(val) || inherits(val, "tbl_df") || is.matrix(val)) {
+              return(TRUE)
+            }
+            if (exists(sv, envir = .GlobalEnv, inherits = FALSE) &&
+                is.numeric(val) && length(val) > 1L) {
+              return(TRUE)
+            }
+          }
+        }
+      }
     }
     return(FALSE)
   }
@@ -153,7 +202,9 @@ fastml_recipe_step_contains_external_reference <- function(step, depth = 0, max_
     }
     components <- as.list(step)
     for (component in components) {
-      if (fastml_recipe_step_contains_external_reference(component, depth + 1, max_depth)) {
+      if (fastml_recipe_step_contains_external_reference(
+        component, depth + 1, max_depth, recipe_vars = recipe_vars
+      )) {
         return(TRUE)
       }
     }
@@ -168,6 +219,11 @@ fastml_detect_leaky_recipe_steps <- function(recipe) {
   if (is.null(recipe$steps) || length(recipe$steps) == 0) {
     return(flagged)
   }
+  recipe_vars <- if (!is.null(recipe$var_info) && "variable" %in% names(recipe$var_info)) {
+    as.character(recipe$var_info$variable)
+  } else {
+    character()
+  }
   safe_classes <- c(
     "step_dummy", "step_novel", "step_unknown", "step_zv",
     "step_normalize", "step_center", "step_scale",
@@ -180,7 +236,7 @@ fastml_detect_leaky_recipe_steps <- function(recipe) {
     if (inherits(step, safe_classes)) {
       next
     }
-    if (fastml_recipe_step_contains_external_reference(step)) {
+    if (fastml_recipe_step_contains_external_reference(step, recipe_vars = recipe_vars)) {
       flagged <- c(flagged, label)
     }
   }
@@ -314,12 +370,16 @@ fastml_fetch_sandbox_function <- function(name) {
 
 fastml_build_sandbox_env <- function(audit_env, context) {
   env <- new.env(parent = baseenv())
+  guard_env <- new.env(parent = baseenv())
+  guard_env$context <- context
 
   makeActiveBinding(
     ".GlobalEnv",
-    function(value) {
-      stop(sprintf("Sandboxed %s cannot access .GlobalEnv.", context), call. = FALSE)
-    },
+    local({
+      function(value) {
+        stop(sprintf("Sandboxed %s cannot access .GlobalEnv.", context), call. = FALSE)
+      }
+    }, envir = guard_env),
     env
   )
 
@@ -330,7 +390,7 @@ fastml_build_sandbox_env <- function(audit_env, context) {
     }
     base::assign(x, value, pos = pos, envir = envir, inherits = inherits, immediate = immediate)
   }
-  environment(env$assign) <- baseenv()
+  environment(env$assign) <- guard_env
 
   env$rm <- function(..., list = character(), pos = -1, envir = as.environment(pos), inherits = FALSE) {
     target <- if (!missing(envir)) envir else as.environment(pos)
@@ -339,7 +399,7 @@ fastml_build_sandbox_env <- function(audit_env, context) {
     }
     base::rm(..., list = list, pos = pos, envir = envir, inherits = inherits)
   }
-  environment(env$rm) <- baseenv()
+  environment(env$rm) <- guard_env
 
   env$get <- function(x, pos = -1, envir = as.environment(pos), inherits = FALSE) {
     target <- if (!missing(envir)) envir else as.environment(pos)
@@ -348,25 +408,50 @@ fastml_build_sandbox_env <- function(audit_env, context) {
     }
     base::get(x, pos = pos, envir = envir, inherits = inherits)
   }
-  environment(env$get) <- baseenv()
+  environment(env$get) <- guard_env
+
+  env[["<<-"]] <- function(x, value) {
+    stop(sprintf("Sandboxed %s cannot use super-assignment '<<-'.", context), call. = FALSE)
+  }
+  environment(env[["<<-"]]) <- guard_env
+
+  env[["->>"]] <- function(value, x) {
+    stop(sprintf("Sandboxed %s cannot use super-assignment '->>'.", context), call. = FALSE)
+  }
+  environment(env[["->>"]]) <- guard_env
 
   fastml_populate_sandbox_defaults(env)
 
   if (!is.null(audit_env) && isTRUE(audit_env$enabled)) {
+    make_audit_wrapper <- function(fun, name, ctx, a_env, register_fn, emit_fn) {
+      force(fun)
+      force(name)
+      force(ctx)
+      force(a_env)
+      force(register_fn)
+      force(emit_fn)
+      function(...) {
+        msg <- sprintf("fastml audit: %s attempted to call %s(), which may access external resources.", ctx, name)
+        register_fn(a_env, msg, severity = "warning", context = ctx)
+        emit_fn(a_env, msg)
+        fun(...)
+      }
+    }
+    environment(make_audit_wrapper) <- baseenv()
+
     for (fn_name in fastml_audit_io_functions()) {
       base_fun <- fastml_fetch_sandbox_function(fn_name)
       if (is.null(base_fun)) {
         next
       }
-      env[[fn_name]] <- (function(fun, name) {
-        function(...) {
-          msg <- sprintf("fastml audit: %s attempted to call %s(), which may access external resources.", context, name)
-          fastml_register_audit(audit_env, msg, severity = "warning", context = context)
-          fastml_audit_emit_warning(audit_env, msg)
-          fun(...)
-        }
-      })(base_fun, fn_name)
-      environment(env[[fn_name]]) <- baseenv()
+      env[[fn_name]] <- make_audit_wrapper(
+        fun = base_fun,
+        name = fn_name,
+        ctx = context,
+        a_env = audit_env,
+        register_fn = fastml_register_audit,
+        emit_fn = fastml_audit_emit_warning
+      )
     }
   }
 
@@ -379,6 +464,25 @@ fastml_prepare_sandboxed_function <- function(fn, audit_env, context) {
   }
   if (is.primitive(fn)) {
     stop(sprintf("%s must not be a primitive function.", context), call. = FALSE)
+  }
+  # Reject explicit namespace-qualified bypasses such as base::`<<-` or base::assign
+  disallowed_ns_calls <- c("<<-", "->>", "assign", "rm", "remove", "globalenv")
+  has_ns_bypass <- function(expr) {
+    if (!is.call(expr)) return(FALSE)
+    fn_head <- expr[[1]]
+    if (is.call(fn_head) && as.character(fn_head[[1]]) %in% c("::", ":::")) {
+      if (length(fn_head) >= 3L && is.symbol(fn_head[[3]]) &&
+          as.character(fn_head[[3]]) %in% disallowed_ns_calls) {
+        return(TRUE)
+      }
+    }
+    any(vapply(as.list(expr), has_ns_bypass, logical(1)))
+  }
+  if (has_ns_bypass(body(fn))) {
+    stop(
+      sprintf("Sandboxed %s cannot invoke namespace-qualified global assignment or removal helpers.", context),
+      call. = FALSE
+    )
   }
   sandbox_env <- fastml_build_sandbox_env(audit_env, context)
   fn_copy <- fn
@@ -430,6 +534,13 @@ fastml_run_user_hook <- function(fn, data, context, audit_env, extra_args = list
   args <- c(list(data_copy), extra_args)
 
   pre_globals <- ls(.GlobalEnv, all.names = TRUE)
+  pre_vals <- if (length(pre_globals) > 0L) {
+    lapply(stats::setNames(pre_globals, pre_globals), function(nm) {
+      tryCatch(get(nm, envir = .GlobalEnv, inherits = FALSE), error = function(e) NULL)
+    })
+  } else {
+    list()
+  }
   result <- tryCatch({
     do.call(fn_prepared, args)
   }, error = function(e) {
@@ -438,10 +549,18 @@ fastml_run_user_hook <- function(fn, data, context, audit_env, extra_args = list
   post_globals <- ls(.GlobalEnv, all.names = TRUE)
   added <- setdiff(post_globals, pre_globals)
   removed <- setdiff(pre_globals, post_globals)
+  modified <- character(0)
+  for (nm in intersect(pre_globals, post_globals)) {
+    if (identical(nm, ".Random.seed")) next
+    post_val <- tryCatch(get(nm, envir = .GlobalEnv, inherits = FALSE), error = function(e) NULL)
+    if (!identical(post_val, pre_vals[[nm]])) {
+      modified <- c(modified, nm)
+    }
+  }
   if (length(added) > 0) {
     rm(list = added, envir = .GlobalEnv)
   }
-  if (length(added) > 0 || length(removed) > 0) {
+  if (length(added) > 0 || length(removed) > 0 || length(modified) > 0) {
     msg <- sprintf("Sandboxed %s attempted to modify the global environment.", context)
     fastml_register_audit(audit_env, msg, severity = "warning", context = context)
     stop(msg, call. = FALSE)

@@ -7,8 +7,8 @@
 #' @param ... Additional arguments passed to `iml::FeatureEffect`.
 #'
 #' @return An `iml` object containing ALE results.
-#' @importFrom ggplot2 ggplot aes geom_line geom_col geom_rug labs
-#' @importFrom rlang sym
+#' @importFrom ggplot2 ggplot aes geom_line geom_col geom_rug labs facet_wrap
+#' @importFrom rlang sym .data
 #' @importFrom recipes bake
 #' @param data Character string specifying which data to use: \code{"train"} (default) or \code{"test"}.
 #' @export
@@ -141,15 +141,29 @@ explain_ale <- function(object, feature, data = c("train", "test"), ...) {
   value_sym <- rlang::sym(".value")
   is_categorical <- is.factor(plot_data[[feature]]) || is.character(plot_data[[feature]])
 
+  has_class_col <- ".class" %in% names(plot_data) && length(unique(plot_data$.class)) > 1L
+
   if (is_categorical) {
     p <- ggplot2::ggplot(plot_data, ggplot2::aes(x = !!feature_sym, y = !!value_sym)) +
       ggplot2::geom_col() +
+      ggplot2::labs(x = feature, y = "ALE")
+  } else if (has_class_col) {
+    p <- ggplot2::ggplot(
+      plot_data,
+      ggplot2::aes(x = !!feature_sym, y = !!value_sym, group = .data$.class)
+    ) +
+      ggplot2::geom_line() +
+      ggplot2::geom_rug(data = x, ggplot2::aes(x = !!feature_sym), alpha = 0.2, inherit.aes = FALSE) +
       ggplot2::labs(x = feature, y = "ALE")
   } else {
     p <- ggplot2::ggplot(plot_data, ggplot2::aes(x = !!feature_sym, y = !!value_sym)) +
       ggplot2::geom_line() +
       ggplot2::geom_rug(data = x, ggplot2::aes(x = !!feature_sym), alpha = 0.2, inherit.aes = FALSE) +
       ggplot2::labs(x = feature, y = "ALE")
+  }
+
+  if (has_class_col) {
+    p <- p + ggplot2::facet_wrap(~ .class)
   }
 
   print(p)

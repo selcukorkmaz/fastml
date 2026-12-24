@@ -12,32 +12,44 @@
   verbose = FALSE,
   postprocess_fn = NULL,
   eval_time = NULL,
+  calibrated = TRUE,
   ...
 )
 }
 \arguments{
-\item{object}{A fitted `fastml` object created by the `fastml()` function.}
+\item{object}{A fitted \code{fastml} object created by \code{\link{fastml}}.}
 
 \item{newdata}{A data frame or tibble containing new predictor data for which to generate predictions.}
 
-\item{type}{Type of prediction to return. One of `"auto"` (default), `"class"`, `"prob"`, `"numeric"`,
-`"survival"`, or `"risk"`.
-- `"auto"`: chooses `"class"` for classification, `"numeric"` for regression, and `"survival"` for survival.
-- `"prob"`: returns class probabilities (only for classification).
-- `"class"`: returns predicted class labels.
-- `"numeric"`: returns predicted numeric values (for regression).
-- `"survival"`: returns survival probabilities at the supplied `eval_time` horizons (for survival tasks).
-- `"risk"`: returns risk scores on the linear predictor scale (for survival tasks).}
+\item{type}{Type of prediction to return. One of \code{"auto"} (default), \code{"class"}, \code{"prob"}, \code{"numeric"},
+\code{"survival"}, or \code{"risk"}.
+\itemize{
+  \item \code{"auto"}: chooses \code{"class"} for classification, \code{"numeric"} for regression, and \code{"survival"} for survival.
+  \item \code{"prob"}: returns class probabilities (only for classification).
+  \item \code{"class"}: returns predicted class labels. When a binary model was fitted with \code{calibrate_probs} or a tuned/custom \code{class_threshold}, probabilities are calibrated (when \code{calibrated = TRUE}) and thresholded using the stored out-of-fold or fixed cutoff.
+  \item \code{"numeric"}: returns predicted numeric values (for regression).
+  \item \code{"survival"}: returns survival probabilities at the supplied \code{eval_time} horizons (for survival tasks).
+  \item \code{"risk"}: returns risk scores where higher values indicate higher hazard / worse survival (for survival tasks).
+}}
 
-\item{model_name}{(Optional) Name of a specific model to use when `object$best_model` contains multiple models.}
+\item{model_name}{(Optional) Name(s) of specific model(s) to use (exact display
+name, canonical algorithm name, or \code{"best"}). When omitted, predicts
+with \code{object$best_model}.}
 
-\item{verbose}{Logical; if `TRUE`, prints progress messages showing which models are used during prediction.}
+\item{verbose}{Logical; if \code{TRUE}, prints progress messages showing which models are used during prediction.}
 
 \item{postprocess_fn}{(Optional) A function to apply to the final predictions (e.g., inverse transforms, thresholding).}
 
 \item{eval_time}{Optional numeric vector of time points (on the original time
-scale) at which to return survival probabilities when `type = "survival"`.
+scale) at which to return survival probabilities when \code{type = "survival"}.
 Required for survival tasks when requesting survival curves.}
+
+\item{calibrated}{Logical; if \code{TRUE} (default) and the \code{fastml} object was
+fitted with \code{calibrate_probs} (\code{"platt"} or \code{"isotonic"}), applies the
+stored out-of-fold probability calibrator before returning probabilities
+or thresholded class predictions. Set to \code{FALSE} to obtain raw uncalibrated
+probabilities (and, for \code{type = "class"} with a tuned threshold, apply the
+corresponding uncalibrated threshold rather than the calibrated cutoff).}
 
 \item{...}{Additional arguments (currently unused).}
 }
@@ -46,7 +58,7 @@ A vector of predictions, or a named list of predictions (if multiple models are 
         If `postprocess_fn` is supplied, its output will be returned instead.
 }
 \description{
-Generates predictions from a trained `fastml` object on new data.
-Supports both single-model and multi-model workflows, and handles classification
-and regression tasks with optional post-processing and verbosity.
+Generates predictions from a trained \code{fastml} object on new data.
+Supports both single-model and multi-model workflows across classification,
+regression, and survival tasks with optional post-processing and verbosity.
 }

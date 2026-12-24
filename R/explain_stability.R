@@ -63,7 +63,6 @@
 #' @importFrom rlang .data
 #' @importFrom stats aggregate qnorm sd
 #' @importFrom utils head
-#' @importFrom tune extract_fit_parsnip
 #' @importFrom workflows extract_recipe extract_fit_parsnip
 #' @importFrom recipes bake
 #' @importFrom ggplot2 ggplot aes geom_point geom_errorbarh labs theme_minimal theme element_text
@@ -103,28 +102,35 @@ explain_stability <- function(object,
   }
 
   # Determine which model to analyze
+  avail_resamp <- names(object$resampling_results)
+  best_keys <- fastml_best_model_keys(object)
   if (is.null(model_name)) {
-    # Use best model name
-    if (!is.null(object$best_model_name)) {
-      model_name <- paste0(
-        names(object$best_model_name),
-        " (",
-        object$best_model_name,
-        ")"
-      )
+    matched_best <- intersect(best_keys, avail_resamp)
+    if (length(matched_best) > 1L) {
+      message(sprintf(
+        "Multiple models tied for best (%s); computing stability for '%s'.",
+        paste(matched_best, collapse = ", "),
+        matched_best[1]
+      ))
+      model_name <- matched_best[1]
+    } else if (length(matched_best) == 1L) {
+      model_name <- matched_best[1]
     } else {
-      model_name <- names(object$resampling_results)[1]
+      model_name <- avail_resamp[1]
     }
-  }
-
-  if (!model_name %in% names(object$resampling_results)) {
-    stop(
-      sprintf(
-        "Model '%s' not found in resampling results. Available models: %s",
-        model_name,
-        paste(names(object$resampling_results), collapse = ", ")
+  } else {
+    resolved <- fastml_filter_model_names(avail_resamp, model_name, best_keys)
+    if (length(resolved) > 1L) {
+      stop(
+        sprintf(
+          "Ambiguous 'model_name' (%s) matches multiple models: %s. Specify the full 'algorithm (engine)' name.",
+          paste(as.character(model_name), collapse = ", "),
+          paste(resolved, collapse = ", ")
+        ),
+        call. = FALSE
       )
-    )
+    }
+    model_name <- resolved[1]
   }
 
   resample_entry <- object$resampling_results[[model_name]]
@@ -235,10 +241,6 @@ explain_stability <- function(object,
       next
     }
 
-    # Use raw data (without label) for DALEX - it will permute original features
-    x_data <- fold_data[, setdiff(names(fold_data), label), drop = FALSE]
-    y_data <- fold_data[[label]]
-
     # Extract preprocessor for use in predict_function (workflows only)
     fold_preprocessor <- NULL
     if (inherits(fold_model, "workflow")) {
@@ -246,6 +248,34 @@ explain_stability <- function(object,
         workflows::extract_recipe(fold_model),
         error = function(e) NULL
       )
+    }
+
+    # Drop outcome and non-predictor structural columns (group_cols, block_col)
+    # so group/ordering identifiers are never permuted as features.
+    drop_explain_cols <- unique(c(
+      label,
+      fastml_recipe_structural_cols(fold_preprocessor),
+      fastml_recipe_structural_cols(object$preprocessor)
+    ))
+    x_data <- fold_data[, setdiff(names(fold_data), drop_explain_cols), drop = FALSE]
+    y_data <- fold_data[[label]]
+
+    # Resolve binary positive class once so y_target and predict_function align.
+    fold_pos_class <- NULL
+    if (task == "classification") {
+      y_chr_chk <- as.character(y_data)
+      class_levels_chk <- if (!is.null(label_levels)) label_levels else unique(y_chr_chk)
+      if (length(unique(class_levels_chk)) == 2L) {
+        if (!is.null(positive_class)) {
+          fold_pos_class <- as.character(positive_class)[1]
+        } else if (length(class_levels_chk) == 2L) {
+          fold_pos_class <- if (!is.null(event_class) && identical(event_class, "second")) {
+            class_levels_chk[2]
+          } else {
+            class_levels_chk[1]
+          }
+        }
+      }
     }
 
     # Coerce target for DALEX
@@ -258,23 +288,10 @@ explain_stability <- function(object,
         if (n_classes > 2) {
           # Multiclass: keep labels to align with probability column names
           factor(y_chr, levels = class_levels)
+        } else if (!is.null(fold_pos_class)) {
+          as.numeric(y_chr == fold_pos_class)
         } else {
-          # Binary: map to 0/1 using positive class when available
-          pos_class <- NULL
-          if (!is.null(positive_class)) {
-            pos_class <- positive_class
-          } else if (!is.null(label_levels) && length(label_levels) == 2) {
-            pos_class <- if (!is.null(event_class) && event_class == "first") {
-              label_levels[1]
-            } else {
-              label_levels[2]
-            }
-          }
-          if (!is.null(pos_class)) {
-            as.numeric(tolower(trimws(y_chr)) == tolower(trimws(pos_class)))
-          } else {
-            as.numeric(as.factor(y_chr)) - 1
-          }
+          as.numeric(as.factor(y_chr)) - 1
         }
       } else {
         y_num <- as.numeric(y_data)
@@ -291,8 +308,10 @@ explain_stability <- function(object,
 
     # Build predict function that handles preprocessing internally
     # This allows DALEX to permute raw features while still getting correct predictions
-    # Capture fold_preprocessor in closure for use during prediction
+    # Capture fold_preprocessor and positive class in closure for use during prediction
     local_preprocessor <- fold_preprocessor
+    local_pos_class <- fold_pos_class
+    local_event_class <- if (!is.null(event_class) && event_class %in% c("first", "second")) event_class else "first"
 
     predict_function <- function(m, newdata) {
       # For workflows: predict handles baking internally, so pass data directly
@@ -327,8 +346,21 @@ explain_stability <- function(object,
         if (ncol(p) > 2) {
           return(as.matrix(p))
         }
-        # Binary: return probability of positive class
-        return(as.numeric(p[[ncol(p)]]))
+        # Binary: match the positive class column explicitly (aligned with y_target)
+        if (!is.null(local_pos_class)) {
+          pos_idx <- match(local_pos_class, colnames(p))
+          if (is.na(pos_idx)) {
+            pos_idx <- match(make.names(local_pos_class), make.names(colnames(p)))
+          }
+          if (is.na(pos_idx) && !anyDuplicated(tolower(colnames(p)))) {
+            pos_idx <- match(tolower(trimws(local_pos_class)), tolower(trimws(colnames(p))))
+          }
+          if (!is.na(pos_idx)) {
+            return(as.numeric(p[[pos_idx]]))
+          }
+        }
+        fallback_col <- if (identical(local_event_class, "second")) ncol(p) else 1L
+        return(as.numeric(p[[fallback_col]]))
       } else {
         p <- predict(m, new_data = processed_data, type = "numeric")
         return(as.numeric(p$.pred))

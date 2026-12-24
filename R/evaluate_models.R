@@ -21,9 +21,12 @@
 #' @param metric The performance metric to optimize (e.g., "accuracy", "rmse").
 #' @param event_class A single string. Either "first" or "second" to specify which level of truth to consider as the "event".
 #' @param class_threshold For binary classification, controls how class probabilities
-#'   are converted into hard class predictions. The default is `0.5` (standard threshold).
-#'   Numeric values in (0, 1) set a fixed threshold. Use `"auto"` to tune a threshold
-#'   on training data to maximize F1; use `"model"` to keep the model's default predictions.
+#'   are converted into hard class predictions. The default is \code{0.5} (standard threshold).
+#'   Numeric values in (0, 1) set a fixed threshold. Use \code{"auto"} (or a metric
+#'   name such as \code{"f1"}, \code{"youden"}, \code{"sens"}, \code{"spec"}) to
+#'   tune a threshold, or \code{"model"} to keep the model's default predictions.
+#'   When \code{resolved_thresholds} supplies an entry for a model (e.g., from
+#'   out-of-fold tuning), it takes precedence over \code{class_threshold}.
 #' @param multiclass_auc For multiclass ROC AUC, the averaging method to use:
 #'   `"macro"` (default, tidymodels) or `"macro_weighted"`. Macro weights each
 #'   class equally, while macro_weighted weights by class prevalence and can
@@ -52,11 +55,16 @@
 #'   `eval_times` as the explicit evaluation grid and applies yardstick-style
 #'   Brier/IBS normalization; when `eval_times` is `NULL`, time-dependent Brier
 #'   metrics are omitted.
-#' @param precomputed_predictions Optional data frame or nested list of
-#'   previously generated predictions (per algorithm/engine) to reuse instead
-#'   of recomputing. This is mainly used when combining results across engines.
+#' @param precomputed_predictions Reserved for internal API compatibility
+#'   (currently unused; predictions are computed directly from each fitted model).
 #' @param summaryFunction Optional custom classification metric function passed
 #'   through to \code{process_model} for holdout evaluation.
+#' @param calibrators Optional named list of \code{fastml_calibrator} objects
+#'   (keyed by algorithm or nested by algorithm and engine) to apply during
+#'   binary classification holdout evaluation.
+#' @param resolved_thresholds Optional named list of pre-resolved threshold
+#'   specifications (keyed by algorithm or nested by algorithm and engine) to
+#'   apply during binary classification holdout evaluation.
 #' @return A list with two elements:
 #'   \describe{
 #'     \item{performance}{A named list of performance metric tibbles for each model.}
@@ -82,7 +90,9 @@ fastml_compute_holdout_results <- function(models,
                                            survival_metric_convention = "fastml",
                                            precomputed_predictions = NULL,
                                            summaryFunction = NULL,
-                                           multiclass_auc = "macro") {
+                                           multiclass_auc = "macro",
+                                           calibrators = NULL,
+                                           resolved_thresholds = NULL) {
   survival_metric_convention <- fastml_normalize_survival_convention(survival_metric_convention)
   # Load required packages
   required_pkgs <- c("yardstick", "parsnip", "tune", "workflows",
@@ -119,6 +129,26 @@ fastml_compute_holdout_results <- function(models,
     NULL
   }
 
+  lookup_nested_entry <- function(container, algo_name, engine_name, leaf_predicate) {
+    if (is.null(container) || !is.list(container)) {
+      return(NULL)
+    }
+    entry <- container[[algo_name]]
+    if (is.null(entry)) {
+      return(NULL)
+    }
+    if (leaf_predicate(entry)) {
+      return(entry)
+    }
+    if (is.list(entry) && !is.null(engine_name) && !is.na(engine_name)) {
+      sub_entry <- entry[[engine_name]]
+      if (!is.null(sub_entry) && leaf_predicate(sub_entry)) {
+        return(sub_entry)
+      }
+    }
+    NULL
+  }
+
   # Iterate over the models object. Check if the model is nested (i.e. a list of engines)
   for (algo in names(models)) {
     performance[[algo]] <- list()
@@ -130,6 +160,14 @@ fastml_compute_holdout_results <- function(models,
       for (eng in names(models[[algo]])) {
         model_obj <- models[[algo]][[eng]]
         reused_preds <- reuse_prediction(algo, eng)
+        cal_obj <- lookup_nested_entry(
+          calibrators, algo, eng,
+          function(x) inherits(x, "fastml_calibrator")
+        )
+        thr_obj <- lookup_nested_entry(
+          resolved_thresholds, algo, eng,
+          function(x) is.list(x) && "value" %in% names(x)
+        )
         result <- process_model(model_obj,
                                 model_id = paste(algo, eng, sep = "_"),
                                 task = task,
@@ -151,7 +189,9 @@ fastml_compute_holdout_results <- function(models,
                                 at_risk_threshold = at_risk_threshold,
                                 survival_metric_convention = survival_metric_convention,
                                 precomputed_predictions = reused_preds,
-                                multiclass_auc = multiclass_auc)
+                                multiclass_auc = multiclass_auc,
+                                calibrator = cal_obj,
+                                resolved_threshold = thr_obj)
         if (!is.null(result)) {
           performance[[algo]][[eng]] <- result$performance
           predictions_list[[algo]][[eng]] <- result$predictions
@@ -169,6 +209,14 @@ fastml_compute_holdout_results <- function(models,
         NA
       }
       reused_preds <- reuse_prediction(algo, eng)
+      cal_obj <- lookup_nested_entry(
+        calibrators, algo, eng,
+        function(x) inherits(x, "fastml_calibrator")
+      )
+      thr_obj <- lookup_nested_entry(
+        resolved_thresholds, algo, eng,
+        function(x) is.list(x) && "value" %in% names(x)
+      )
       result <- process_model(model_obj = models[[algo]],
                               model_id = algo,
                               task = task,
@@ -190,7 +238,9 @@ fastml_compute_holdout_results <- function(models,
                               at_risk_threshold = at_risk_threshold,
                               survival_metric_convention = survival_metric_convention,
                               precomputed_predictions = reused_preds,
-                              multiclass_auc = multiclass_auc)
+                              multiclass_auc = multiclass_auc,
+                              calibrator = cal_obj,
+                              resolved_threshold = thr_obj)
 
 
 
@@ -201,8 +251,12 @@ fastml_compute_holdout_results <- function(models,
     }
   }
 
-  unwrap_single_engine <- function(entry) {
-    if (is.list(entry) && !inherits(entry, "data.frame") && length(entry) == 1) {
+  unwrap_single_engine <- function(entry, algo_name) {
+    orig_entry <- models[[algo_name]]
+    was_multi_engine <- is.list(orig_entry) &&
+      !inherits(orig_entry, c("workflow", "tune_results", "fastml_native_survival")) &&
+      length(orig_entry) > 1L
+    if (!was_multi_engine && is.list(entry) && !inherits(entry, "data.frame") && length(entry) == 1L) {
       single <- entry[[1]]
       if (inherits(single, "data.frame")) {
         return(single)
@@ -211,8 +265,14 @@ fastml_compute_holdout_results <- function(models,
     entry
   }
 
-  performance <- lapply(performance, unwrap_single_engine)
-  predictions_list <- lapply(predictions_list, unwrap_single_engine)
+  performance <- stats::setNames(
+    lapply(names(performance), function(alg) unwrap_single_engine(performance[[alg]], alg)),
+    names(performance)
+  )
+  predictions_list <- stats::setNames(
+    lapply(names(predictions_list), function(alg) unwrap_single_engine(predictions_list[[alg]], alg)),
+    names(predictions_list)
+  )
 
   list(performance = performance, predictions = predictions_list)
 }
@@ -236,7 +296,9 @@ evaluate_models <- function(models,
                             survival_metric_convention = "fastml",
                             precomputed_predictions = NULL,
                             summaryFunction = NULL,
-                            multiclass_auc = "macro") {
+                            multiclass_auc = "macro",
+                            calibrators = NULL,
+                            resolved_thresholds = NULL) {
   fastml_compute_holdout_results(
     models = models,
     train_data = train_data,
@@ -257,6 +319,8 @@ evaluate_models <- function(models,
     survival_metric_convention = survival_metric_convention,
     precomputed_predictions = precomputed_predictions,
     summaryFunction = summaryFunction,
-    multiclass_auc = multiclass_auc
+    multiclass_auc = multiclass_auc,
+    calibrators = calibrators,
+    resolved_thresholds = resolved_thresholds
   )
 }

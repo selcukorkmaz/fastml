@@ -153,7 +153,7 @@ fastml_recipe_structural_cols <- function(recipe) {
     return(character())
   }
   bake_req <- recipe$requirements$bake
-  roles <- intersect(c("grouping", "ordering"), names(bake_req)[!bake_req])
+  roles <- intersect(c("grouping", "ordering", "survival_outcome"), names(bake_req)[!bake_req])
   unique(recipe$var_info$variable[recipe$var_info$role %in% roles])
 }
 

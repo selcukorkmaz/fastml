@@ -265,12 +265,18 @@ summary.fastml <- function(object,
       metrics[ord]
     }
 
-    match_metric_by_time <- function(target_time, numeric_map, tau_limit) {
+    match_metric_by_time <- function(target_time, numeric_map, tau_limit, exact_tol = NULL) {
       if (length(target_time) != 1 || !is.finite(target_time) || target_time <= 0) {
         return(NA_character_)
       }
       if (is.finite(tau_limit)) {
-        target_time <- min(target_time, tau_limit)
+        if (!is.null(exact_tol)) {
+          if (target_time > tau_limit + exact_tol) {
+            return(NA_character_)
+          }
+        } else {
+          target_time <- min(target_time, tau_limit)
+        }
       }
       valid_idx <- which(is.finite(numeric_map))
       if (length(valid_idx) == 0) {
@@ -281,6 +287,9 @@ summary.fastml <- function(object,
       idx <- valid_idx[best_idx]
       best_diff <- diffs[best_idx]
       if (length(idx) != 1 || !is.finite(best_diff)) {
+        return(NA_character_)
+      }
+      if (!is.null(exact_tol) && best_diff > exact_tol) {
         return(NA_character_)
       }
       names(numeric_map)[idx]
@@ -483,12 +492,17 @@ summary.fastml <- function(object,
           matched_metrics <- c(matched_metrics, bt)
         } else {
           bt_numeric <- suppressWarnings(as.numeric(bt))
-          if (length(bt_numeric) == 1 && is.finite(bt_numeric) && bt_numeric > 0) {
-            metric_name <- match_metric_by_time(bt_numeric, numeric_time_map, tau_max)
-            if (!is.na(metric_name)) {
-              matched_metrics <- c(matched_metrics, metric_name)
+          if (length(bt_numeric) == 1 && is.finite(bt_numeric)) {
+            if (bt_numeric > 0) {
+              tol_bt <- max(1e-6, 1e-3 * bt_numeric)
+              metric_name <- match_metric_by_time(bt_numeric, numeric_time_map, tau_max, exact_tol = tol_bt)
+              if (!is.na(metric_name)) {
+                matched_metrics <- c(matched_metrics, metric_name)
+              } else {
+                unmatched_numeric <- c(unmatched_numeric, bt_numeric)
+              }
             } else {
-              unmatched_numeric <- c(unmatched_numeric, bt_numeric)
+              failure_times <- c(failure_times, bt_numeric)
             }
           }
         }
@@ -517,7 +531,8 @@ summary.fastml <- function(object,
         to_retry <- setdiff(unmatched_numeric, failure_times)
         if (length(to_retry) > 0) {
           for (bt_numeric in to_retry) {
-            metric_name <- match_metric_by_time(bt_numeric, numeric_time_map, tau_max)
+            tol_bt <- max(1e-6, 1e-3 * bt_numeric)
+            metric_name <- match_metric_by_time(bt_numeric, numeric_time_map, tau_max, exact_tol = tol_bt)
             if (!is.na(metric_name)) {
               matched_metrics <- c(matched_metrics, metric_name)
             } else {
@@ -594,7 +609,11 @@ summary.fastml <- function(object,
   }
   metrics_for_numeric <- metrics_for_sub
   keep_metrics <- metrics_for_numeric
-  if (length(engine_names) == 1 && "LiblineaR" %in% engine_names) {
+  eng_vals_flat <- as.character(unlist(engine_names, use.names = FALSE))
+  if (length(engine_names) == 1L &&
+      length(eng_vals_flat) > 0L &&
+      all(eng_vals_flat == "LiblineaR") &&
+      identical(names(engine_names)[1], "svm_linear")) {
     allowed_liblinear <- c("accuracy", "kap", "sens", "spec", "precision", "f_meas")
     keep_metrics <- intersect(keep_metrics, allowed_liblinear)
     if (!(main_metric %in% keep_metrics) && main_metric %in% metrics_for_numeric) {
@@ -622,10 +641,11 @@ summary.fastml <- function(object,
   select_cols_numeric <- c("Model", "Engine", keep_metrics)
   select_cols_numeric <- intersect(select_cols_numeric, colnames(performance_wide))
   performance_wide <- dplyr::select(performance_wide, dplyr::all_of(select_cols_numeric))
-  select_cols_display <- c("Model", "Engine", desired_metrics)
+  desired_metrics_display <- unique(c(desired_metrics, main_metric))
+  select_cols_display <- c("Model", "Engine", desired_metrics_display)
   select_cols_display <- intersect(select_cols_display, colnames(performance_display))
   performance_display <- dplyr::select(performance_display, dplyr::all_of(select_cols_display))
-  desired_metrics <- intersect(desired_metrics, select_cols_display[!(select_cols_display %in% c("Model", "Engine"))])
+  desired_metrics <- intersect(desired_metrics_display, select_cols_display[!(select_cols_display %in% c("Model", "Engine"))])
 
 
 
@@ -640,18 +660,39 @@ summary.fastml <- function(object,
   if (has_cv_metrics) {
     # Helper function to find CV data with flexible key matching
     find_cv_data <- function(m, e, fold_lookup, metrics_lookup) {
-      combined_key <- paste0(m, " (", e, ")")
+      display_m <- m
+      if (identical(task, "survival")) {
+        if (m %in% c("xgboost", "xgboost_aft")) display_m <- "xgboost (AFT)"
+        if (m %in% c("rand_forest", "rand_forest_survival")) display_m <- "rand_forest (censored)"
+      }
+      candidate_keys <- unique(c(
+        paste0(display_m, " (", e, ")"),
+        paste0(m, " (", e, ")"),
+        display_m,
+        m
+      ))
       # Try multiple key formats in cv_fold_lookup first (preferred source)
-      cv_df <- fold_lookup[[combined_key]]
-      if (is.null(cv_df)) cv_df <- fold_lookup[[m]]
+      cv_df <- NULL
+      for (k in candidate_keys) {
+        if (!is.null(fold_lookup[[k]])) {
+          cv_df <- fold_lookup[[k]]
+          break
+        }
+      }
       # Try partial matching if exact match fails
       if (is.null(cv_df) && length(fold_lookup) > 0) {
         matching_keys <- grep(paste0("^", m), names(fold_lookup), value = TRUE)
         if (length(matching_keys) > 0) cv_df <- fold_lookup[[matching_keys[1]]]
       }
       # Fall back to cv_metrics_lookup only if fold_lookup has nothing
-      if (is.null(cv_df)) cv_df <- metrics_lookup[[combined_key]]
-      if (is.null(cv_df)) cv_df <- metrics_lookup[[m]]
+      if (is.null(cv_df)) {
+        for (k in candidate_keys) {
+          if (!is.null(metrics_lookup[[k]])) {
+            cv_df <- metrics_lookup[[k]]
+            break
+          }
+        }
+      }
       if (is.null(cv_df) && length(metrics_lookup) > 0) {
         matching_keys <- grep(paste0("^", m), names(metrics_lookup), value = TRUE)
         if (length(matching_keys) > 0) cv_df <- metrics_lookup[[matching_keys[1]]]
@@ -766,56 +807,45 @@ summary.fastml <- function(object,
 
 
 
-  # Filter rows where the Model is in best_model_name and its Engine equals best_model_name[Model]
-  best_val_df <- performance_wide %>%
-    filter(Model %in% names(best_model_name)) %>%
-    filter({
-      if (length(Model) == 0) {
-        rep(FALSE, length(Model))
-      } else {
-        mapply(function(m, e) {
-          bm <- best_model_name[[m]]
-          if (is.null(bm) || length(bm) == 0 || is.na(bm)) {
-            return(FALSE)
-          }
-          e == bm
-        }, Model, Engine)
-      }
-    })
-
-
-
-  best_lookup <- if (!is.null(best_model_name)) {
-    stats::setNames(as.character(best_model_name), names(best_model_name))
+  best_pair_keys <- if (!is.null(best_model_name) && length(best_model_name) > 0L) {
+    paste(names(best_model_name), as.character(best_model_name), sep = "\r")
   } else {
     character(0)
   }
-  expected_engine <- best_lookup[performance_wide$Model]
-  best_model_idx <- which(!is.na(expected_engine) & performance_wide$Engine == expected_engine)
+
+  # Filter rows where the (Model, Engine) pair is in best_model_name
+  best_val_df <- performance_wide %>%
+    dplyr::filter(paste(as.character(Model), as.character(Engine), sep = "\r") %in% best_pair_keys)
+
+  best_model_idx <- which(
+    paste(as.character(performance_wide$Model), as.character(performance_wide$Engine), sep = "\r") %in% best_pair_keys
+  )
 
 
-  if(length(algorithm) == 1 && algorithm == "best"){
+  if (length(algorithm) == 1 && identical(algorithm, "best")) {
     selected_model_idx <- best_model_idx
     desired_models <- object$best_model
-  }else{
+  } else {
+    canonical_model_algo <- function(nm_vec) {
+      parts <- fastml_split_model_name(nm_vec)
+      vapply(parts$algorithm, function(a) {
+        if (identical(a, "xgboost (AFT)")) "xgboost_aft"
+        else if (identical(a, "rand_forest (censored)")) "rand_forest_survival"
+        else a
+      }, character(1))
+    }
+    clean_names <- canonical_model_algo(names(object$models))
+    req_algos <- vapply(as.character(algorithm), function(a) {
+      if (identical(task, "survival") && identical(a, "xgboost")) "xgboost_aft"
+      else if (identical(task, "survival") && identical(a, "rand_forest")) "rand_forest_survival"
+      else a
+    }, character(1))
 
-    clean_names <- sub(" \\(.*\\)", "", names(object$models))
-
-    if(all(algorithm %in% clean_names)){
-
-      selected_model_idx <- which(performance_wide$Model %in% algorithm)
-
-      clean_model_names <- sub(" \\(.*\\)", "", names(object$models))
-      matching_index <- match(algorithm, clean_model_names)
-
-      if (all(!is.na(matching_index))) {
-        desired_models <- object$models[matching_index]
-      } else {
-        desired_models <- NULL  # Handle case where algorithm is not found
-      }
-
-    }else{
-
+    if (all(req_algos %in% clean_names)) {
+      selected_model_idx <- which(performance_wide$Model %in% req_algos)
+      matching_index <- which(clean_names %in% req_algos)
+      desired_models <- if (length(matching_index) > 0L) object$models[matching_index] else NULL
+    } else {
       stop("Not all specified algorithms entered correctly.")
     }
   }
@@ -824,7 +854,28 @@ summary.fastml <- function(object,
 
   cat("\n===== fastml Model Summary =====\n")
   cat("Task:", task, "\n")
-  cat("Number of Models Trained:", model_count, "\n\n")
+  cat("Number of Models Trained:", model_count, "\n")
+  cal_method_sum <- object$calibrate_probs %||% "none"
+  n_cal_sum <- if (!is.null(object$calibrators) && is.list(object$calibrators)) length(object$calibrators) else 0L
+  if (!identical(cal_method_sum, "none") && n_cal_sum > 0L) {
+    cat(sprintf("Probability Calibration: %s (out-of-fold; %d/%d models)\n", cal_method_sum, n_cal_sum, model_count))
+  }
+  best_keys_sum <- fastml_best_model_keys(object)
+  if (identical(task, "classification") && !is.null(object$class_thresholds) && length(best_keys_sum) > 0L) {
+    best_thr_sum <- object$class_thresholds[[best_keys_sum[1]]]
+    if (!is.null(best_thr_sum) && is.finite(best_thr_sum$value) &&
+        (!identical(best_thr_sum$source, "fixed") || abs(best_thr_sum$value - 0.5) > 1e-12)) {
+      src_lbl <- if (identical(best_thr_sum$source, "oof")) {
+        sprintf("OOF %s", best_thr_sum$metric)
+      } else if (identical(best_thr_sum$source, "in_sample")) {
+        sprintf("in-sample %s", best_thr_sum$metric)
+      } else {
+        "fixed"
+      }
+      cat(sprintf("Classification Threshold: %.4f (%s)\n", best_thr_sum$value, src_lbl))
+    }
+  }
+  cat("\n")
 
   # Compute safe column widths helper
 
@@ -960,7 +1011,7 @@ summary.fastml <- function(object,
   print_table(header, data_str, col_keys)
 
   if (!has_cv_metrics && all(algorithm == "best")) {
-    cat("\u2020 Selected based on ", main_metric, "\n\n", sep = "")
+    cat("\u2020 Defaulted to first trained model (no resampling selection)\n\n", sep = "")
   } else {
     cat("\n")
   }
@@ -1088,10 +1139,8 @@ summary.fastml <- function(object,
           next
         }
         if (!"term" %in% names(df)) {
-          df <- rownames(df)
-        }
-        if (!"term" %in% names(df)) {
-          df <- seq_len(nrow(df))
+          rn <- rownames(df)
+          df$term <- if (!is.null(rn) && length(rn) == nrow(df)) rn else as.character(seq_len(nrow(df)))
         }
         df <- df[, c("term", setdiff(names(df), "term")), drop = FALSE]
         return(df)
@@ -1460,8 +1509,15 @@ summary.fastml <- function(object,
         if (!is.null(xlevels)) {
           for (i in seq_along(strata_details)) {
             col_nm <- strata_details[[i]]$column
-            if (!is.null(col_nm) && col_nm %in% names(xlevels)) {
-              level_vals <- as.character(xlevels[[col_nm]])
+            xlev_key <- if (!is.null(col_nm) && paste0("strata(", col_nm, ")") %in% names(xlevels)) {
+              paste0("strata(", col_nm, ")")
+            } else if (!is.null(col_nm) && col_nm %in% names(xlevels)) {
+              col_nm
+            } else {
+              NULL
+            }
+            if (!is.null(xlev_key)) {
+              level_vals <- as.character(xlevels[[xlev_key]])
               level_vals <- level_vals[!is.na(level_vals)]
               if (length(level_vals) > 0) {
                 strata_details[[i]]$levels <- unique(level_vals)
@@ -1547,9 +1603,18 @@ summary.fastml <- function(object,
       booster <- tryCatch(fit_obj$booster, error = function(e) NULL)
       rounds <- NA_real_
       if (!is.null(booster)) {
-        rounds <- tryCatch(as.numeric(booster$niter), error = function(e) NA_real_)
+        rounds <- tryCatch({
+          r <- xgboost::xgb.get.num.boosted.rounds(booster)
+          if (length(r) == 1L && is.finite(as.numeric(r))) as.numeric(r) else NA_real_
+        }, error = function(e) NA_real_)
+        if (!is.finite(rounds)) {
+          r2 <- tryCatch(booster$niter, error = function(e) NULL)
+          if (!is.null(r2) && length(r2) == 1L && is.finite(as.numeric(r2))) {
+            rounds <- as.numeric(r2)
+          }
+        }
       }
-      if (is.finite(rounds) && rounds > 0) {
+      if (length(rounds) == 1L && is.finite(rounds) && rounds > 0) {
         cat("  Boosting rounds:", format_numeric_single(rounds, digits = 0), "\n")
       }
       feat_count <- length(tryCatch(fit_obj$feature_names, error = function(e) NULL))

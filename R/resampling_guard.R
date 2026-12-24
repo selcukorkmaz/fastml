@@ -141,7 +141,7 @@ fastml_guard_detect_full_analysis <- function(in_id, total_rows, is_bootstrap = 
   all(sorted_unique == seq_len(total_rows))
 }
 
-fastml_guarded_resample_fit <- function(workflow_spec,
+fastml_guarded_resample_fit <- function(workflow_spec = NULL,
                                         resamples,
                                         original_train_rows,
                                         task,
@@ -160,7 +160,9 @@ fastml_guarded_resample_fit <- function(workflow_spec,
                                         seed = NULL,
                                         summaryFunction = NULL,
                                         multiclass_auc = "macro",
-                                        store_fold_models = FALSE) {
+                                        store_fold_models = FALSE,
+                                        fit_fn = NULL,
+                                        capture_oof = TRUE) {
   survival_metric_convention <- fastml_normalize_survival_convention(survival_metric_convention)
   plan <- NULL
   if (fastml_is_resample_plan(resamples)) {
@@ -179,10 +181,25 @@ fastml_guarded_resample_fit <- function(workflow_spec,
 
   index_name <- fastml_guard_select_index_name(splits)
   bootstrap_resamples <- fastml_guard_is_bootstrap_resamples(resamples, plan)
+  fold_labels <- fastml_extract_fold_labels(resamples, length(splits))
+
+  thr_spec_guard <- if (identical(task, "classification")) {
+    suppressWarnings(fastml_resolve_class_threshold_spec(class_threshold, metric))
+  } else {
+    list(mode = "model", metric = NULL, value = NA_real_)
+  }
+  use_lofo_threshold <- identical(task, "classification") &&
+    identical(thr_spec_guard$mode, "tuned") &&
+    length(splits) >= 2L
+  fold_class_threshold <- if (use_lofo_threshold) 0.5 else class_threshold
+  capture_preds_internal <- isTRUE(capture_oof) || use_lofo_threshold
 
   fold_metrics <- vector("list", length(splits))
+  names(fold_metrics) <- as.character(seq_along(splits))
+  fold_preds <- if (capture_preds_internal) vector("list", length(splits)) else NULL
   fold_models <- if (store_fold_models) vector("list", length(splits)) else NULL
   fold_train_data <- if (store_fold_models) vector("list", length(splits)) else NULL
+  fold_errors <- character(0)
 
   for (i in seq_along(splits)) {
     split <- splits[[i]]
@@ -202,53 +219,143 @@ fastml_guarded_resample_fit <- function(workflow_spec,
     analysis_data <- rsample::analysis(split)
     assessment_data <- rsample::assessment(split)
 
-    fit_args <- list(object = workflow_spec, data = analysis_data)
     fold_seed <- fastml_tuning_seed(seed, offset = i)
-    fold_fit <- fastml_with_seed(fold_seed, function() {
-      if (!is.null(engine_args) && length(engine_args) > 0) {
-        call_with_engine_params(parsnip::fit, fit_args, engine_args)
-      } else {
-        parsnip::fit(workflow_spec, data = analysis_data)
+    if (!is.null(fit_fn)) {
+      fold_fit <- tryCatch(
+        fastml_with_seed(fold_seed, function() {
+          fit_fn(analysis_data, fold_seed)
+        }),
+        error = function(e) {
+          msg <- conditionMessage(e)
+          fold_errors <<- c(fold_errors, sprintf("%s: %s", fold_labels[[i]], msg))
+          warning(
+            sprintf("Fold '%s' failed during guarded native survival fit: %s", fold_labels[[i]], msg),
+            call. = FALSE
+          )
+          NULL
+        }
+      )
+      if (is.null(fold_fit)) {
+        rm(analysis_data)
+        rm(assessment_data)
+        next
       }
-    })
-
-    fold_result <- process_model(
-      model_obj = fold_fit,
-      model_id = paste0("fold_", i),
-      task = task,
-      test_data = assessment_data,
-      label = label,
-      event_class = event_class,
-      class_threshold = class_threshold,
-      start_col = start_col,
-      time_col = time_col,
-      status_col = status_col,
-      engine = engine,
-      train_data = analysis_data,
-      metric = metric,
-      eval_times_user = eval_times,
-      bootstrap_ci = FALSE,
-      bootstrap_samples = 0,
-      bootstrap_seed = NULL,
-      at_risk_threshold = at_risk_threshold,
-      survival_metric_convention = survival_metric_convention,
-      summaryFunction = summaryFunction,
-      multiclass_auc = multiclass_auc
-    )
-
-    fold_metrics[[i]] <- fold_result$performance
-
-    # Optionally store fold models for stability analysis
-    if (store_fold_models) {
-      fold_models[[i]] <- fold_fit
-      fold_train_data[[i]] <- analysis_data
     } else {
+      fit_args <- list(object = workflow_spec, data = analysis_data)
+      fold_fit <- fastml_with_seed(fold_seed, function() {
+        if (!is.null(engine_args) && length(engine_args) > 0) {
+          call_with_engine_params(parsnip::fit, fit_args, engine_args)
+        } else {
+          parsnip::fit(workflow_spec, data = analysis_data)
+        }
+      })
+    }
+
+    fold_result <- if (!is.null(fit_fn)) {
+      tryCatch(
+        process_model(
+          model_obj = fold_fit,
+          model_id = paste0("fold_", i),
+          task = task,
+          test_data = assessment_data,
+          label = label,
+          event_class = event_class,
+          class_threshold = fold_class_threshold,
+          start_col = start_col,
+          time_col = time_col,
+          status_col = status_col,
+          engine = engine,
+          train_data = analysis_data,
+          metric = metric,
+          eval_times_user = eval_times,
+          bootstrap_ci = FALSE,
+          bootstrap_samples = 0,
+          bootstrap_seed = NULL,
+          at_risk_threshold = at_risk_threshold,
+          survival_metric_convention = survival_metric_convention,
+          summaryFunction = summaryFunction,
+          multiclass_auc = multiclass_auc
+        ),
+        error = function(e) {
+          msg <- conditionMessage(e)
+          fold_errors <<- c(fold_errors, sprintf("%s: %s", fold_labels[[i]], msg))
+          warning(
+            sprintf("Fold '%s' evaluation failed during guarded native survival resampling: %s", fold_labels[[i]], msg),
+            call. = FALSE
+          )
+          NULL
+        }
+      )
+    } else {
+      process_model(
+        model_obj = fold_fit,
+        model_id = paste0("fold_", i),
+        task = task,
+        test_data = assessment_data,
+        label = label,
+        event_class = event_class,
+        class_threshold = fold_class_threshold,
+        start_col = start_col,
+        time_col = time_col,
+        status_col = status_col,
+        engine = engine,
+        train_data = analysis_data,
+        metric = metric,
+        eval_times_user = eval_times,
+        bootstrap_ci = FALSE,
+        bootstrap_samples = 0,
+        bootstrap_seed = NULL,
+        at_risk_threshold = at_risk_threshold,
+        survival_metric_convention = survival_metric_convention,
+        summaryFunction = summaryFunction,
+        multiclass_auc = multiclass_auc
+      )
+    }
+
+    if (!is.null(fold_result) && !is.null(fold_result$performance)) {
+      fold_metrics[[i]] <- fold_result$performance
+      if (capture_preds_internal && !is.null(fold_result$predictions)) {
+        fold_preds[[i]] <- fastml_prepare_oof_slice(
+          pred_df = fold_result$predictions,
+          split = split,
+          fold_label = fold_labels[[i]],
+          task = task
+        )
+      }
+      if (store_fold_models) {
+        fold_models[[i]] <- fold_fit
+        fold_train_data[[i]] <- analysis_data
+      }
+    }
+
+    if (!store_fold_models || is.null(fold_result) || is.null(fold_result$performance)) {
       rm(fold_fit)
       rm(analysis_data)
     }
     rm(assessment_data)
     gc(verbose = FALSE)
   }
+
+  valid_fold_idx <- !vapply(fold_metrics, is.null, logical(1))
+  if (!any(valid_fold_idx)) {
+    err_detail <- if (length(fold_errors) > 0) paste(fold_errors, collapse = "; ") else "no folds returned metrics"
+    stop(sprintf("All resampling folds failed: %s", err_detail), call. = FALSE)
+  }
+
+  if (use_lofo_threshold && !is.null(fold_preds)) {
+    lofo_res <- fastml_recompute_lofo_threshold_folds(
+      fold_metrics = fold_metrics,
+      fold_preds = fold_preds,
+      threshold_metric = thr_spec_guard$metric,
+      event_class = event_class,
+      metric_name = metric,
+      summaryFunction = summaryFunction
+    )
+    fold_metrics <- lofo_res$fold_metrics
+    fold_preds <- lofo_res$fold_preds
+  }
+
+  fold_metrics <- fold_metrics[valid_fold_idx]
 
   fold_metrics_df <- dplyr::bind_rows(fold_metrics, .id = "fold")
   ci_cols <- c(".lower", ".upper", ".n_boot")
@@ -267,7 +374,7 @@ fastml_guarded_resample_fit <- function(workflow_spec,
       dplyr::group_by(.metric) %>%
       dplyr::summarise(
         mean_est = mean(.estimate, na.rm = TRUE),
-        n_valid = sum(!is.na(.estimate)),
+        n_valid = sum(is.finite(.estimate)),
         sd_est = stats::sd(.estimate, na.rm = TRUE),
         .groups = "drop"
       ) %>%
@@ -287,7 +394,7 @@ fastml_guarded_resample_fit <- function(workflow_spec,
       dplyr::group_by(.metric, .estimator) %>%
       dplyr::summarise(
         mean_est = mean(.estimate, na.rm = TRUE),
-        n_valid = sum(!is.na(.estimate)),
+        n_valid = sum(is.finite(.estimate)),
         sd_est = stats::sd(.estimate, na.rm = TRUE),
         .groups = "drop"
       ) %>%
@@ -301,9 +408,18 @@ fastml_guarded_resample_fit <- function(workflow_spec,
       )
   }
 
+  oof_predictions <- NULL
+  if (isTRUE(capture_oof) && !is.null(fold_preds)) {
+    non_null_preds <- fold_preds[!vapply(fold_preds, is.null, logical(1))]
+    if (length(non_null_preds) > 0) {
+      oof_predictions <- tibble::as_tibble(dplyr::bind_rows(non_null_preds))
+    }
+  }
+
   result <- list(
     aggregated = aggregated,
-    folds = fold_metrics_df
+    folds = fold_metrics_df,
+    oof_predictions = oof_predictions
   )
 
   # Add fold models for stability analysis if requested

@@ -18,7 +18,6 @@
 #'   \item If \code{x} is a character vector: returns a character vector with cleaned elements.
 #' }
 #'
-#' @importFrom dplyr rename_with all_of
 #' @importFrom janitor make_clean_names
 #' @importFrom stringr str_detect
 #' @export
@@ -29,40 +28,53 @@ sanitize <- function(x) {
     str_detect(name, "[^a-zA-Z0-9_]")
   }
 
-  # Helper function that cleans a vector of names
+  # Helper function that cleans a vector of names without creating collisions
   clean_names_vector <- function(name_vec) {
-    # Handle empty vector case - sapply returns list() for empty input
     if (length(name_vec) == 0) {
       return(character(0))
     }
-    # Use make_clean_names() with a custom 'replace' to handle mu, colons, slashes, and spaces
-    sapply(name_vec, function(n) {
-      make_clean_names(
-        n,
-        replace = c(
-          ":"     = "",    # Remove colons
-          "/"     = "_",   # Replace slashes with underscores
-          " "     = "_"    # Replace spaces with underscores
-        )
+    make_clean_names(
+      name_vec,
+      replace = c(
+        ":"     = "",    # Remove colons
+        "/"     = "_",   # Replace slashes with underscores
+        " "     = "_"    # Replace spaces with underscores
       )
-    }, USE.NAMES = FALSE)
+    )
   }
 
   # If x is a data frame, rename its columns that contain special characters
+  # while keeping untouched clean names intact and disambiguating any collisions.
   if (is.data.frame(x)) {
-    # Identify columns needing cleaning
-    columns_with_special_chars <- names(x)[has_special_chars(names(x))]
+    orig_names <- names(x)
+    dirty_mask <- has_special_chars(orig_names)
 
-    if(length(columns_with_special_chars) > 0){
-      x <- rename_with(
-        x,
-        ~ clean_names_vector(.),
-        .cols = all_of(columns_with_special_chars)
-      )
+    if (any(dirty_mask)) {
+      cleaned_dirty <- clean_names_vector(orig_names[dirty_mask])
+      final_names <- orig_names
+      used <- orig_names[!dirty_mask]
+      dirty_idx <- which(dirty_mask)
+      for (k in seq_along(dirty_idx)) {
+        cand <- cleaned_dirty[k]
+        if (cand %in% used) {
+          suffix <- 2L
+          repeat {
+            alt <- paste0(cand, "_", suffix)
+            if (!(alt %in% used)) {
+              cand <- alt
+              break
+            }
+            suffix <- suffix + 1L
+          }
+        }
+        final_names[dirty_idx[k]] <- cand
+        used <- c(used, cand)
+      }
+      names(x) <- final_names
     }
     return(x)
 
-    # If x is a character vector, simply clean each element
+    # If x is a character vector, clean all elements together to ensure uniqueness
   } else if (is.character(x)) {
     return(clean_names_vector(x))
 

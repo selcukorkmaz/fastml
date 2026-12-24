@@ -11,7 +11,7 @@ compute_ibrier(
   status_vec,
   tau,
   censor_eval_fn,
-  normalize_by = c("non_missing", "n"),
+  normalize_by = c("n", "non_missing"),
   include_zero = TRUE
 )
 }
@@ -31,8 +31,9 @@ compute_ibrier(
 evaluates the censoring survival function \eqn{G(t)}.}
 
 \item{normalize_by}{Character string specifying how to normalize Brier
-scores. Use \code{"non_missing"} (default) to divide by the number of
-non-missing contributions or \code{"n"} to divide by the total sample size.}
+scores. Use \code{"n"} (default, Graf's IPCW estimator) to divide by the
+number of evaluable subjects, or \code{"non_missing"} to divide only by
+subjects with non-zero IPCW weight.}
 
 \item{include_zero}{Logical; if \code{TRUE}, integrates from time 0 with a
 Brier score of 0 when the evaluation grid starts after 0.}

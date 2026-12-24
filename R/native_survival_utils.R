@@ -90,13 +90,29 @@ fastml_prepare_native_survival_predictors <- function(model, baked_newdata, orig
       strata_levels <- tryCatch(fit_obj$xlevels, error = function(e) NULL)
     }
     for (sc in model$strata_cols) {
-      if (!(sc %in% names(pred_predictors)) && sc %in% names(original_newdata)) {
+      # Always read strata labels from the unscaled original data when present
+      # so numeric strata columns transformed by centering/scaling still match
+      # the training factor levels recorded in fit_obj$xlevels.
+      if (sc %in% names(original_newdata)) {
         pred_predictors[[sc]] <- original_newdata[[sc]]
       }
       if (sc %in% names(pred_predictors)) {
         pred_predictors[[sc]] <- as.factor(pred_predictors[[sc]])
-        if (!is.null(strata_levels) && sc %in% names(strata_levels)) {
-          pred_predictors[[sc]] <- factor(pred_predictors[[sc]], levels = strata_levels[[sc]])
+        known_levels <- NULL
+        strata_key <- paste0("strata(", sc, ")")
+        if (!is.null(strata_levels)) {
+          if (strata_key %in% names(strata_levels)) {
+            known_levels <- strata_levels[[strata_key]]
+          } else if (sc %in% names(strata_levels)) {
+            known_levels <- strata_levels[[sc]]
+          }
+        }
+        if (is.null(known_levels) && !is.null(model$strata_info) &&
+            !is.null(model$strata_info[[sc]]$levels)) {
+          known_levels <- model$strata_info[[sc]]$levels
+        }
+        if (!is.null(known_levels)) {
+          pred_predictors[[sc]] <- factor(pred_predictors[[sc]], levels = known_levels)
         }
       }
     }

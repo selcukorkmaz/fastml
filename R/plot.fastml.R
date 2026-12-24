@@ -85,11 +85,12 @@ plot.fastml <- function(x,
     perf_entry <- performance[[model_name]]
 
     resolve_engine <- function(default_engine = NA_character_) {
-      if (!is.null(engine_names) && !is.null(engine_names[[model_name]]) && !is.na(engine_names[[model_name]])) {
-        return(engine_names[[model_name]])
+      if (!is.null(engine_names) && !is.null(engine_names[[model_name]]) &&
+          length(engine_names[[model_name]]) >= 1L && !is.na(engine_names[[model_name]][1])) {
+        return(as.character(engine_names[[model_name]][1]))
       }
       if (!is.null(best_model_name) && model_name %in% names(best_model_name)) {
-        return(as.character(best_model_name[[model_name]]))
+        return(as.character(best_model_name[[model_name]][1]))
       }
       default_engine
     }
@@ -120,16 +121,16 @@ plot.fastml <- function(x,
   }
 
   if (task == "classification") {
-    desired_metrics <- c("accuracy", "f_meas", "kap", "precision", "sens", "spec", "roc_auc", "logloss", "brier_score")
+    desired_metrics <- c("accuracy", "f_meas", "kap", "precision", "sens", "spec", "roc_auc", "logloss", "brier_score", "ece")
   } else if (task == "regression") {
-    desired_metrics <- c("rmse", "rsq", "mae")
+    desired_metrics <- c("rmse", "rsq", "rsq_trad", "mae")
   } else if (task == "survival") {
     brier_metrics <- sort(grep("^brier_t", all_metric_names, value = TRUE))
     desired_metrics <- c("c_index", "uno_c", "ibs", "rmst_diff", brier_metrics)
   } else {
     desired_metrics <- unique(performance_df$.metric)
   }
-  desired_metrics <- intersect(desired_metrics, all_metric_names)
+  desired_metrics <- intersect(unique(c(desired_metrics, main_metric)), all_metric_names)
   if (length(desired_metrics) == 0) {
     desired_metrics <- main_metric
   }
@@ -137,20 +138,27 @@ plot.fastml <- function(x,
   performance_sub <- performance_df[
     performance_df$.metric %in% desired_metrics,
   ] %>%
-    dplyr::select(-dplyr::any_of(".estimator"))
+    dplyr::select(dplyr::all_of(c("Model", "Engine", ".metric", ".estimate"))) %>%
+    dplyr::distinct()
 
-  if (length(engine_names) == 1 && "LiblineaR" %in% engine_names) {
+  eng_vals_flat <- as.character(unlist(engine_names, use.names = FALSE))
+  is_liblinear_svm_only <- length(engine_names) == 1L &&
+    length(eng_vals_flat) > 0L &&
+    all(eng_vals_flat == "LiblineaR") &&
+    identical(names(engine_names)[1], "svm_linear")
+  if (is_liblinear_svm_only) {
     performance_wide <- tidyr::pivot_wider(
       performance_sub,
       names_from  = ".metric",
       values_from = ".estimate"
-    ) %>%
-      dplyr::select(Model, Engine, accuracy, kap, sens, spec, precision, f_meas)
+    )
+    select_cols <- intersect(
+      c("Model", "Engine", "accuracy", "kap", "sens", "spec", "precision", "f_meas"),
+      colnames(performance_wide)
+    )
+    performance_wide <- dplyr::select(performance_wide, dplyr::all_of(select_cols))
   } else {
     keep_metrics <- desired_metrics
-    if (length(engine_names) == 1 && "LiblineaR" %in% engine_names) {
-      keep_metrics <- intersect(keep_metrics, c("accuracy", "kap", "sens", "spec", "precision", "f_meas"))
-    }
     performance_wide <- tidyr::pivot_wider(
       performance_sub,
       names_from  = ".metric",
@@ -162,7 +170,7 @@ plot.fastml <- function(x,
   }
 
   brier_cols <- grep("^brier_t", colnames(performance_wide), value = TRUE)
-  ascending_metrics <- unique(c("rmse", "mae", "ibs", "logloss", "brier_score", "mse", brier_cols))
+  ascending_metrics <- unique(c("rmse", "mae", "ibs", "logloss", "brier_score", "ece", "mse", brier_cols))
   if (main_metric %in% ascending_metrics) {
     performance_wide <- performance_wide[order(performance_wide[[main_metric]], na.last = TRUE), ]
   } else {
@@ -170,20 +178,24 @@ plot.fastml <- function(x,
   }
 
   display_names <- c(
-    accuracy  = "Accuracy",
-    f_meas    = "F1 Score",
-    kap       = "Kappa",
-    precision = "Precision",
-    roc_auc   = "ROC AUC",
-    sens      = "Sensitivity",
-    spec      = "Specificity",
-    rsq       = "R-squared",
-    mae       = "MAE",
-    rmse      = "RMSE",
-    c_index   = "Harrell C-index",
-    uno_c     = "Uno's C-index",
-    ibs       = "Integrated Brier Score",
-    rmst_diff = "RMST diff (t_max)"
+    accuracy    = "Accuracy",
+    f_meas      = "F1 Score",
+    kap         = "Kappa",
+    precision   = "Precision",
+    roc_auc     = "ROC AUC",
+    sens        = "Sensitivity",
+    spec        = "Specificity",
+    logloss     = "Logloss",
+    brier_score = "Brier Score",
+    ece         = "ECE",
+    rsq         = "R-squared",
+    rsq_trad    = "R-squared (trad)",
+    mae         = "MAE",
+    rmse        = "RMSE",
+    c_index     = "Harrell C-index",
+    uno_c       = "Uno's C-index",
+    ibs         = "Integrated Brier Score",
+    rmst_diff   = "RMST diff (t_max)"
   )
   t_max_val <- x$survival_t_max
   if (!is.null(t_max_val) && length(t_max_val) == 1 && is.finite(t_max_val) && t_max_val > 0) {
@@ -225,16 +237,22 @@ plot.fastml <- function(x,
     )
 
     if (task == "classification") {
-      class_order <- c("Accuracy", "F1 Score", "Kappa", "Precision", "Sensitivity", "Specificity", "ROC AUC")
-      present_class_metrics <- intersect(class_order, unique(performance_melt$Metric))
-      if (length(present_class_metrics) > 0) {
-        performance_melt$Metric <- factor(performance_melt$Metric, levels = present_class_metrics)
+      class_order <- c(
+        "Accuracy", "F1 Score", "Kappa", "Precision",
+        "Sensitivity", "Specificity", "ROC AUC",
+        "Logloss", "Brier Score", "ECE"
+      )
+      uniq_m <- unique(performance_melt$Metric)
+      ordered_levels <- c(intersect(class_order, uniq_m), setdiff(uniq_m, class_order))
+      if (length(ordered_levels) > 0) {
+        performance_melt$Metric <- factor(performance_melt$Metric, levels = ordered_levels)
       }
     } else if (task == "regression") {
-      reg_order <- c("RMSE", "R-squared", "MAE")
-      present_reg_metrics <- intersect(reg_order, unique(performance_melt$Metric))
-      if (length(present_reg_metrics) > 0) {
-        performance_melt$Metric <- factor(performance_melt$Metric, levels = present_reg_metrics)
+      reg_order <- c("RMSE", "R-squared", "R-squared (trad)", "MAE")
+      uniq_m <- unique(performance_melt$Metric)
+      ordered_levels <- c(intersect(reg_order, uniq_m), setdiff(uniq_m, reg_order))
+      if (length(ordered_levels) > 0) {
+        performance_melt$Metric <- factor(performance_melt$Metric, levels = ordered_levels)
       }
     } else if (task == "survival") {
       rmst_label <- display_names[["rmst_diff"]]
@@ -244,9 +262,10 @@ plot.fastml <- function(x,
       surv_order <- c("Harrell C-index", "Uno's C-index", "Integrated Brier Score", rmst_label)
       brier_labels <- display_names[grep("^brier_t", names(display_names))]
       surv_order <- c(surv_order, brier_labels)
-      present_surv_metrics <- intersect(surv_order, unique(performance_melt$Metric))
-      if (length(present_surv_metrics) > 0) {
-        performance_melt$Metric <- factor(performance_melt$Metric, levels = present_surv_metrics)
+      uniq_m <- unique(performance_melt$Metric)
+      ordered_levels <- c(intersect(surv_order, uniq_m), setdiff(uniq_m, surv_order))
+      if (length(ordered_levels) > 0) {
+        performance_melt$Metric <- factor(performance_melt$Metric, levels = ordered_levels)
       }
     }
 
@@ -264,7 +283,9 @@ plot.fastml <- function(x,
         y     = "Metric Value"
       )
 
-    if (task == "classification") {
+    finite_vals <- performance_melt$Value[is.finite(performance_melt$Value)]
+    if (task == "classification" && length(finite_vals) > 0 &&
+        all(finite_vals >= 0 & finite_vals <= 1)) {
       p_bar <- p_bar + ggplot2::ylim(0, 1)
     }
 
@@ -311,10 +332,10 @@ plot.fastml <- function(x,
 
         # Loop over each engine in the current algorithm group
         for (eng in names(engines_to_process)) {
-          if(eng == "LiblineaR"){
-            warning("Engine 'LiblineaR' does not provide probability predictions; no ROC curve (roc_auc) will be computed.")
+          if (eng == "LiblineaR" && identical(algo, "svm_linear")) {
+            warning("Engine 'LiblineaR' does not provide probability predictions for 'svm_linear'; no ROC curve (roc_auc) will be computed.")
 
-          }else{
+          } else {
             df <- engines_to_process[[eng]]
             if (!is.null(df) && "truth" %in% names(df)) {
               # Get probability columns matching ".pred_"
@@ -353,8 +374,10 @@ plot.fastml <- function(x,
         # Combine all prediction data frames
 
         dfs_standardized <- lapply(dfs, function(df) {
-          # Check if any column starts with ".pred_p"
-          if (all(grepl("^\\.pred_p", names(df)))) {
+          # Only H2O probability columns carry a ".pred_p<class>" prefix;
+          # do not strip leading "p" from ordinary class names like "pos".
+          is_h2o_df <- "Engine" %in% names(df) && all(as.character(df$Engine) == "h2o")
+          if (is_h2o_df && any(grepl("^\\.pred_p", names(df)))) {
             df <- df %>%
               rename_with(~ sub("^\\.pred_p", ".pred_", .x), starts_with(".pred_p"))
           }
@@ -378,6 +401,16 @@ plot.fastml <- function(x,
         } else {
           roc_list <- list()
 
+          # Fix control/case ordering explicitly so pROC never flips worse-than-chance
+          # models or plots the curve for the negative class.
+          truth_levs <- levels(dfs_roc$truth)
+          neg_class <- setdiff(truth_levs, positive_class)[1]
+          roc_levels <- if (!is.na(neg_class) && positive_class %in% truth_levs) {
+            c(neg_class, positive_class)
+          } else {
+            truth_levs
+          }
+
           # Get the unique combinations by splitting the compound key back into Model and Engine
           groups <- unique(dfs_roc[, c("Model", "Engine")])
           for (i in seq_len(nrow(groups))) {
@@ -388,7 +421,8 @@ plot.fastml <- function(x,
 
             roc_obj <- pROC::roc(response = data_model$truth,
                                 predictor = data_model[[pred_col]],
-                                direction = "auto",
+                                levels = roc_levels,
+                                direction = "<",
                                 quiet = TRUE)
 
             key <- paste(mod, eng, sep = " - ")
@@ -458,9 +492,10 @@ plot.fastml <- function(x,
     if (task == "classification") {
       if (requireNamespace("probably", quietly = TRUE)) {
         df_best <- list()
-        for (model in names(best_model_name)) {
-          engine <- best_model_name[model]
-          name_combined <- paste(model, "(", engine, ")", sep = "")
+        for (bm_idx in seq_along(best_model_name)) {
+          model <- names(best_model_name)[bm_idx]
+          engine <- unname(best_model_name[bm_idx])
+          name_combined <- paste0(model, " (", engine, ")")
 
           model_preds <- predictions_list[[model]]
           if (!is.null(model_preds)) {
@@ -546,10 +581,11 @@ plot.fastml <- function(x,
   if ("residual" %in% type) {
     if (task == "regression") {
       df_best <- list()
-      # Determine the single best model engine
-      for (model in names(best_model_name)) {
-        engine <- best_model_name[model]
-        name_combined <- paste(model, "(", engine, ")", sep = "")
+      # Determine the best model engine(s)
+      for (bm_idx in seq_along(best_model_name)) {
+        model <- names(best_model_name)[bm_idx]
+        engine <- unname(best_model_name[bm_idx])
+        name_combined <- paste0(model, " (", engine, ")")
 
         model_preds <- predictions_list[[model]]
         if (!is.null(model_preds)) {

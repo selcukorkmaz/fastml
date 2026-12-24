@@ -33,3 +33,4 @@ Rscript1aa814787f6
 ^dev$
 ^paper-figures$
 ^.*\.Rcheck$
+^AGENTS\.md$

@@ -101,22 +101,32 @@ flatten_and_rename_models <- function(models) {
 #' @export
 get_best_model_idx <- function(df, metric, group_cols = c("Model", "Engine")) {
   metric_values <- as.numeric(as.character(df[[metric]]))
-  group_values <- interaction(df[, group_cols], drop = TRUE)
+  group_values <- interaction(df[, group_cols, drop = FALSE], drop = TRUE)
+
+  if (!any(is.finite(metric_values))) {
+    return(integer(0))
+  }
 
   lower_is_better <- metric %in% c("rmse", "mae", "ibs", "logloss", "mse",
                                    "brier_score", "ece") ||
     grepl("^brier_t", metric) ||
     grepl("loss", metric)
 
-  if (lower_is_better) {
-    group_val <- ave(metric_values, group_values, FUN = min)
-    overall_val <- min(metric_values)
-  } else {
-    group_val <- ave(metric_values, group_values, FUN = max)
-    overall_val <- max(metric_values)
+  safe_ext <- function(x, fn) {
+    vals <- x[is.finite(x)]
+    if (length(vals) == 0L) NA_real_ else fn(vals)
   }
 
-  best_groups <- unique(group_values[group_val == overall_val])
+  if (lower_is_better) {
+    group_val <- ave(metric_values, group_values, FUN = function(x) safe_ext(x, min))
+    overall_val <- min(metric_values[is.finite(metric_values)])
+  } else {
+    group_val <- ave(metric_values, group_values, FUN = function(x) safe_ext(x, max))
+    overall_val <- max(metric_values[is.finite(metric_values)])
+  }
+
+  matches <- !is.na(group_val) & is.finite(group_val) & (group_val == overall_val)
+  best_groups <- unique(group_values[matches])
   which(group_values %in% best_groups)
 }
 

@@ -27,7 +27,9 @@ process_model(
   metrics = NULL,
   summaryFunction = NULL,
   precomputed_predictions = NULL,
-  multiclass_auc = "macro"
+  multiclass_auc = "macro",
+  calibrator = NULL,
+  resolved_threshold = NULL
 )
 }
 \arguments{
@@ -47,8 +49,11 @@ process_model(
 
 \item{class_threshold}{For binary classification, controls how class probabilities
 are converted into hard class predictions. The default is `0.5` (standard threshold).
-Numeric values in (0, 1) set a fixed threshold. Use `"auto"` to tune a threshold
-on training data to maximize F1; use `"model"` to keep the model's default predictions.}
+Numeric values in (0, 1) set a fixed threshold. Use `"auto"` (or `"f1"`,
+`"youden"`, `"balanced_accuracy"`, `"sens_spec"`) to tune a threshold, or
+`"model"` to keep the model's default predictions. When `resolved_threshold`
+is provided (for example from out-of-fold tuning), it takes precedence over
+in-sample tuning via `class_threshold`.}
 
 \item{start_col}{Optional string. The name of the column specifying the
 start time in counting process (e.g., `(start, stop, event)`) survival
@@ -98,14 +103,20 @@ time-dependent Brier metrics are omitted.}
 \item{summaryFunction}{Optional custom classification metric function passed to
 `yardstick::new_class_metric()` and included in holdout evaluation.}
 
-\item{precomputed_predictions}{Optional data frame or nested list of
-previously generated predictions (per algorithm/engine) to reuse instead
-of re-predicting; primarily used when combining results across engines.}
+\item{precomputed_predictions}{Reserved for internal API compatibility
+(currently unused; predictions are computed directly from the fitted model).}
 
 \item{multiclass_auc}{For multiclass ROC AUC, the averaging method to use:
 `"macro"` (default, tidymodels) or `"macro_weighted"`. Macro weights each
 class equally, while macro_weighted weights by class prevalence and can
 change model rankings on imbalanced data.}
+
+\item{calibrator}{Optional \code{fastml_calibrator} fitted on out-of-fold
+predictions to recalibrate binary class probabilities before evaluation.}
+
+\item{resolved_threshold}{Optional list specifying a pre-resolved binary
+classification threshold (with elements \code{value}, \code{metric}, and
+\code{source}), typically estimated on out-of-fold predictions.}
 }
 \value{
 A list with two elements:

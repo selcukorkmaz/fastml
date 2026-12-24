@@ -167,7 +167,7 @@ define_naive_Bayes_spec <- function(task, tuning = FALSE, engine = "klaR") {
   }
 
   # Retrieve default parameters for naive_Bayes based on engine.
-  defaults <- get_default_params("naive_Bayes", task, engine)
+  defaults <- get_default_params("naive_Bayes", task = task, engine = engine)
 
   # Build the base model spec with tuning or default values.
   if (tuning) {
@@ -277,7 +277,7 @@ define_svm_rbf_spec <- function(task, tuning = FALSE, engine = "kernlab") {
 #' @importFrom tune tune
 #' @noRd
 define_svm_linear_spec <- function(task, tuning = FALSE, engine = "kernlab") {
-  defaults <- get_default_params("svm_linear")
+  defaults <- get_default_params("svm_linear", task = task, engine = engine)
 
   if (tuning) {
     if (task == "regression") {

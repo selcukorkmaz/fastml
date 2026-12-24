@@ -31,6 +31,7 @@ fastml(
   engine_params = list(),
   metric = NULL,
   class_threshold = 0.5,
+  calibrate_probs = "none",
   algorithm_engines = NULL,
   use_parsnip_defaults = FALSE,
   warn_engine_defaults = TRUE,
@@ -99,11 +100,16 @@ realized proportion whenever it differs at all.}
 
 \item{resampling_method}{A string specifying the resampling method for model evaluation. Default is \code{"cv"}
 (cross-validation) for classification/regression. Other options include \code{"none"}, \code{"boot"},
-\code{"repeatedcv"}, \code{"grouped_cv"}, \code{"blocked_cv"}, \code{"rolling_origin"}, and \code{"nested_cv"}.
-For survival tasks, resampling is supported for parsnip-compatible engines (e.g., censored/ranger, glmnet).
-Native survival engines (flexsurv/rstpm2/custom xgboost) ignore resampling and will error if custom resamples
-are supplied. When the task auto-detects survival and \code{resampling_method} is omitted, it defaults to
-\code{"none"} so native engines continue to run; set it explicitly to enable resampling for parsnip survival fits.
+\code{"repeatedcv"}, \code{"validation_split"}, \code{"grouped_cv"}, \code{"blocked_cv"}, \code{"rolling_origin"}, and \code{"nested_cv"}.
+For survival tasks, guarded fold-local resampling (\code{"cv"}, \code{"repeatedcv"},
+\code{"boot"}, \code{"grouped_cv"}, \code{"blocked_cv"}, \code{"rolling_origin"},
+\code{"validation_split"}, or custom \code{resamples}) is supported for both
+parsnip-compatible and native survival engines (\code{cox_ph}, \code{stratified_cox},
+\code{survreg}, \code{parametric_surv}, \code{piecewise_exp}, \code{royston_parmar},
+and \code{xgboost_aft}); \code{"nested_cv"} is not yet supported for survival tasks.
+When \code{task} is (or auto-detects as) \code{"survival"} and \code{resampling_method}
+is omitted, it defaults to \code{"none"} for backward compatibility; set
+\code{resampling_method} explicitly to enable guarded resampling for survival models.
 When \code{group_cols} is supplied (without \code{block_col}) and \code{resampling_method} is omitted, it
 defaults to \code{"grouped_cv"}, with a message, so that the folds keep groups intact as the holdout does.
 Combining \code{group_cols} or \code{block_col} with a method that builds folds from rows (\code{"cv"},
@@ -203,7 +209,7 @@ already kept out of the default recipe's predictors.}
   supplied here can be checked against the one that was used.
 
   Default is \code{NULL}, in which case the package defaults documented in
-  \code{\link{availableMethods}} and the package vignette are used.}
+  \code{\link{availableMethods}} and \code{\link{get_default_params}} are used.}
 
 \item{engine_params}{A named list of engine-level arguments to pass directly
 to the underlying model fitting functions. Use this for fixed settings that
@@ -219,11 +225,26 @@ classification, options include \code{"accuracy"}, \code{"roc_auc"},
 \code{"logloss"}, \code{"brier_score"}, and \code{"ece"} (plus other class metrics).}
 
 \item{class_threshold}{For binary classification, controls how class probabilities
-are converted into hard class predictions during holdout evaluation. The default
-is \code{0.5} (standard threshold). Numeric values in (0, 1) set a fixed threshold.
-Use \code{"auto"} to tune a threshold on training data to maximize F1, or specify
-a metric name (e.g., \code{"sens"}, \code{"spec"}, \code{"youden"}) to optimize
-for that metric. Use \code{"model"} to keep the model's default predictions.}
+are converted into hard class predictions during holdout evaluation and in
+\code{\link{predict.fastml}}. The default is \code{0.5} (standard threshold).
+Numeric values in (0, 1) set a fixed threshold. Use \code{"auto"} to tune a
+threshold to maximize F1 (or the selected class metric), or specify a metric
+name (e.g., \code{"sens"}, \code{"spec"}, \code{"precision"}, \code{"f_meas"},
+\code{"accuracy"}, \code{"youden"}) to optimize for that metric. When
+resampling is enabled, threshold tuning is performed strictly on out-of-fold
+predictions to avoid in-sample overfitting; when resampling is disabled
+(\code{resampling_method = "none"}), it falls back to in-sample training
+predictions with a warning. Use \code{"model"} to keep the model's default
+predictions.}
+
+\item{calibrate_probs}{Character string controlling post-hoc out-of-fold
+probability calibration for binary classification models. One of
+\code{"none"} (default), \code{"platt"} (logistic / Platt scaling), or
+\code{"isotonic"} (isotonic regression via pool-adjacent-violators).
+Calibrators are fitted strictly on out-of-fold predictions from guarded
+resampling, evaluated on the holdout set, and applied automatically in
+\code{\link{predict.fastml}}. Requires binary classification and resampling
+(\code{resampling_method != "none"} or supplied \code{resamples}).}
 
 \item{algorithm_engines}{A named list specifying the engine to use for each algorithm.}
 
@@ -278,7 +299,9 @@ recipe so each resampling split is balanced independently (requires the
 If supplied, \code{resampling_method}, \code{folds}, and \code{repeats} are
 ignored.}
 
-\item{summaryFunction}{A custom summary function for model evaluation. Default is \code{NULL}.}
+\item{summaryFunction}{A custom classification metric function (passed to
+\code{yardstick::new_class_metric()}) for model evaluation. Only supported
+for classification tasks. Default is \code{NULL}.}
 
 \item{use_default_tuning}{Logical. Tuning only runs when resamples are supplied and
 \code{tuning_strategy} is not \code{"none"}. If \code{TRUE} and
@@ -395,22 +418,24 @@ and assess explanation stability. Default is \code{FALSE}.}
 An object of class \code{fastml} containing the best model,
   performance metrics, and other information. Among its components,
   \code{resampling_plan} records the resampling design that was used,
-  \code{preprocessor} the preprocessing specification, and
+  \code{preprocessor} the preprocessing specification,
+  \code{oof_predictions} the out-of-fold assessment predictions per model
+  (when resampling is enabled),
+  \code{calibrators} any fitted out-of-fold probability calibrators,
+  \code{class_thresholds} the resolved binary classification thresholds per
+  model, and
   \code{tuning_grid} the tuning grid that was actually searched, listed per
   algorithm and engine with each parameter marked as coming from the user or
   from the package defaults.
 }
 \description{
-Trains and evaluates multiple classification or regression models automatically detecting the task based on the target variable type.
+Trains and evaluates multiple classification, regression, or survival models.
+The function automatically detects the task based on the target variable type,
+prevents preprocessing data leakage via guarded resampling, and supports
+hyperparameter tuning, out-of-fold probability calibration, and threshold
+optimization.
 }
 \details{
-Fast Machine Learning Function
-
-Trains and evaluates multiple classification or regression models. The function automatically
-detects the task based on the target variable type and can perform advanced hyperparameter tuning
-using various tuning strategies.
-
-
 Model selection is based exclusively on resampling metrics (cross-validation
 or nested CV). The holdout split is reserved for final performance
 estimation and is never used to choose the best model, mirroring
@@ -421,7 +446,7 @@ Macro treats each class equally, while macro_weighted weights by class
 prevalence and can change model rankings on imbalanced data. Keep the same
 setting when comparing runs.
 
-## Tuning: Speed vs Robustness Trade-offs
+\subsection{Tuning: Speed vs Robustness Trade-offs}{
 
 Hyperparameter tuning involves a fundamental trade-off between computational
 cost and the likelihood of finding optimal hyperparameters. fastml provides
@@ -436,7 +461,7 @@ presets via \code{tuning_complexity} to make this trade-off explicit:
 }
 *Grid size shown for 5 tunable parameters (levels^5)
 
-**Recommendations:**
+\strong{Recommendations:}
 \itemize{
   \item Start with \code{tuning_complexity = "quick"} during development
   \item Use \code{"balanced"} (default) for most production pipelines
@@ -447,6 +472,7 @@ presets via \code{tuning_complexity} to make this trade-off explicit:
 
 Use \code{\link{print_tuning_presets}} to see all presets and
 \code{\link{estimate_tuning_time}} to estimate runtime before starting.
+}
 }
 \section{Factor Level Warning}{
 
@@ -473,32 +499,38 @@ data$outcome <- factor(data$outcome, levels = c("positive", "negative"))
 }
 
 \examples{
-\donttest{
-# Example 1: Using the iris dataset for binary classification (excluding 'setosa')
-data(iris)
-iris <- iris[iris$Species != "setosa", ]  # Binary classification
-iris$Species <- factor(iris$Species)
-
-# Define a custom tuning grid for the ranger engine
-tune <- list(
-  rand_forest = list(
-    ranger = list(mtry = c(1, 3))
-  )
-)
-
-# Train models with custom tuning
-model <- fastml(
-  data = iris,
+# Quick binary classification example using only core Imports
+iris_bin <- iris[iris$Species != "setosa", ]
+iris_bin$Species <- factor(iris_bin$Species)
+fit <- fastml(
+  data = iris_bin,
   label = "Species",
-  algorithms = "rand_forest",
-  tune_params = tune,
-  use_default_tuning = TRUE
+  algorithms = "logistic_reg",
+  resampling_method = "cv",
+  folds = 3,
+  seed = 42
 )
+print(fit)
 
-# View model summary
-summary(model)
-
-
-  }
+\donttest{
+# Example with custom tuning for the ranger engine (Suggests)
+if (requireNamespace("ranger", quietly = TRUE)) {
+  tune <- list(
+    rand_forest = list(
+      ranger = list(mtry = c(1, 3))
+    )
+  )
+  model <- fastml(
+    data = iris_bin,
+    label = "Species",
+    algorithms = "rand_forest",
+    tune_params = tune,
+    use_default_tuning = TRUE,
+    folds = 3,
+    seed = 42
+  )
+  summary(model)
+}
+}
 
 }
