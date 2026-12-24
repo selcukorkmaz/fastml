@@ -7,9 +7,9 @@
 <title>fastml: guarded resampling workflows for safe and automated machine learning • fastml</title>
 <script src="lightswitch.js"></script><script src="deps/jquery-3.6.0/jquery-3.6.0.min.js"></script><meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
 <link href="deps/bootstrap-5.3.8/bootstrap.min.css" rel="stylesheet">
-<script src="deps/bootstrap-5.3.8/bootstrap.bundle.min.js"></script><link href="deps/Source_Sans_3-0.4.10/font.css" rel="stylesheet">
-<link href="deps/JetBrains_Mono-0.4.10/font.css" rel="stylesheet">
-<link href="deps/Source_Serif_4-0.4.10/font.css" rel="stylesheet">
+<script src="deps/bootstrap-5.3.8/bootstrap.bundle.min.js"></script><link href="deps/Source_Sans_3-0.5.0/font.css" rel="stylesheet">
+<link href="deps/JetBrains_Mono-0.5.0/font.css" rel="stylesheet">
+<link href="deps/Source_Serif_4-0.5.0/font.css" rel="stylesheet">
 <link href="deps/font-awesome-6.5.2/css/all.min.css" rel="stylesheet">
 <link href="deps/font-awesome-6.5.2/css/v4-shims.min.css" rel="stylesheet">
 <script src="deps/headroom-0.11.0/headroom.min.js"></script><script src="deps/headroom-0.11.0/jQuery.headroom.min.js"></script><script src="deps/bootstrap-toc-1.0.1/bootstrap-toc.min.js"></script><script src="deps/clipboard.js-2.0.11/clipboard.min.js"></script><script src="deps/search-1.0.0/autocomplete.jquery.min.js"></script><script src="deps/search-1.0.0/fuse.min.js"></script><script src="deps/search-1.0.0/mark.min.js"></script><!-- pkgdown --><script src="pkgdown.js"></script><meta property="og:title" content="fastml: guarded resampling workflows for safe and automated machine learning">
@@ -26,7 +26,7 @@
 
     <a class="navbar-brand me-2" href="index.html">fastml</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.7.10</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.8.0</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -372,22 +372,20 @@
 <td>survival</td>
 </tr>
 <tr>
-<td><code>time_varying_cox</code></td>
-<td>survival</td>
-</tr>
-<tr>
 <td><code>survreg</code></td>
 <td>survival</td>
 </tr>
 <tr>
-<td><code>rand_forest</code></td>
+<td>
+<code>rand_forest</code> / <code>rand_forest_survival</code>
+</td>
 <td>aorsf / ranger</td>
 </tr>
 <tr>
 <td>
 <code>xgboost</code> / <code>xgboost_aft</code>
 </td>
-<td>xgboost</td>
+<td>aft</td>
 </tr>
 <tr>
 <td><code>parametric_surv</code></td>
@@ -413,7 +411,7 @@
 <span>  data <span class="op">=</span> <span class="va">df</span>,</span>
 <span>  label <span class="op">=</span> <span class="st">"target"</span>,</span>
 <span>  resampling_method <span class="op">=</span> <span class="st">"cv"</span>,  <span class="co"># default</span></span>
-<span>  cv_folds <span class="op">=</span> <span class="fl">10</span></span>
+<span>  folds <span class="op">=</span> <span class="fl">10</span></span>
 <span><span class="op">)</span></span></code></pre></div>
 <table class="table">
 <thead><tr>
@@ -531,9 +529,9 @@
 <code class="sourceCode R"><span><span class="va">fit</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/fastml.html">fastml</a></span><span class="op">(</span></span>
 <span>  data <span class="op">=</span> <span class="va">df</span>,</span>
 <span>  label <span class="op">=</span> <span class="st">"target"</span>,</span>
-<span>  impute_method <span class="op">=</span> <span class="st">"knnImpute"</span>,   <span class="co"># medianImpute, bagImpute, remove, error</span></span>
-<span>  scale <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"center"</span>, <span class="st">"scale"</span><span class="op">)</span>,</span>
-<span>  balance <span class="op">=</span> <span class="st">"upsample"</span>           <span class="co"># downsample, or none (default)</span></span>
+<span>  impute_method <span class="op">=</span> <span class="st">"knnImpute"</span>,            <span class="co"># medianImpute, bagImpute, remove, error</span></span>
+<span>  scaling_methods <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"center"</span>, <span class="st">"scale"</span><span class="op">)</span>,</span>
+<span>  balance_method <span class="op">=</span> <span class="st">"upsample"</span>             <span class="co"># downsample, or none (default)</span></span>
 <span><span class="op">)</span></span></code></pre></div>
 <p>Transformations applied per fold: imputation, dummy encoding, centering, scaling, zero-variance removal, novel/unknown level handling.</p>
 </div>
@@ -625,37 +623,53 @@
 </h2>
 <div class="sourceCode" id="cb13"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="co"># Save</span></span>
-<span><span class="fu"><a href="reference/save.fastml.html">save.fastml</a></span><span class="op">(</span><span class="va">fit</span>, path <span class="op">=</span> <span class="st">"my_model.rds"</span><span class="op">)</span></span>
+<span><span class="fu"><a href="reference/save.fastml.html">save.fastml</a></span><span class="op">(</span><span class="va">fit</span>, filepath <span class="op">=</span> <span class="st">"my_model.rds"</span><span class="op">)</span></span>
 <span></span>
 <span><span class="co"># Load</span></span>
 <span><span class="va">fit</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/load_model.html">load_model</a></span><span class="op">(</span><span class="st">"my_model.rds"</span><span class="op">)</span></span></code></pre></div>
 </div>
 <div class="section level2">
-<h2 id="survival-analysis">Survival Analysis<a class="anchor" aria-label="anchor" href="#survival-analysis"></a>
+<h2 id="inspection-calibration--model-comparison">Inspection, Calibration &amp; Model Comparison<a class="anchor" aria-label="anchor" href="#inspection-calibration--model-comparison"></a>
 </h2>
 <div class="sourceCode" id="cb14"><pre class="downlit sourceCode r">
+<code class="sourceCode R"><span><span class="co"># Concise overview</span></span>
+<span><span class="fu"><a href="https://rdrr.io/r/base/print.html" class="external-link">print</a></span><span class="op">(</span><span class="va">fit</span><span class="op">)</span></span>
+<span></span>
+<span><span class="co"># Tidy metrics and predictions</span></span>
+<span><span class="fu"><a href="reference/fastml-reexports.html">collect_metrics</a></span><span class="op">(</span><span class="va">fit</span>, source <span class="op">=</span> <span class="st">"cv"</span><span class="op">)</span></span>
+<span><span class="fu"><a href="reference/fastml-reexports.html">collect_predictions</a></span><span class="op">(</span><span class="va">fit</span>, source <span class="op">=</span> <span class="st">"oof"</span><span class="op">)</span></span>
+<span></span>
+<span><span class="co"># Paired Nadeau-Bengio model comparison across shared folds</span></span>
+<span><span class="va">cmp</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/compare_models.html">compare_models</a></span><span class="op">(</span><span class="va">fit</span><span class="op">)</span></span>
+<span><span class="fu"><a href="https://rdrr.io/r/graphics/plot.default.html" class="external-link">plot</a></span><span class="op">(</span><span class="va">cmp</span><span class="op">)</span></span></code></pre></div>
+</div>
+<div class="section level2">
+<h2 id="survival-analysis">Survival Analysis<a class="anchor" aria-label="anchor" href="#survival-analysis"></a>
+</h2>
+<div class="sourceCode" id="cb15"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="kw"><a href="https://rdrr.io/r/base/library.html" class="external-link">library</a></span><span class="op">(</span><span class="va"><a href="https://github.com/therneau/survival" class="external-link">survival</a></span><span class="op">)</span></span>
 <span><span class="fu"><a href="https://rdrr.io/r/utils/data.html" class="external-link">data</a></span><span class="op">(</span><span class="va">lung</span><span class="op">)</span></span>
 <span></span>
 <span><span class="va">fit_surv</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/fastml.html">fastml</a></span><span class="op">(</span></span>
 <span>  data <span class="op">=</span> <span class="va">lung</span>,</span>
 <span>  label <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"time"</span>, <span class="st">"status"</span><span class="op">)</span>,</span>
-<span>  algorithms <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"cox_ph"</span>, <span class="st">"rand_forest"</span><span class="op">)</span>,</span>
+<span>  algorithms <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"cox_ph"</span>, <span class="st">"xgboost_aft"</span><span class="op">)</span>,</span>
+<span>  resampling_method <span class="op">=</span> <span class="st">"cv"</span>,</span>
+<span>  folds <span class="op">=</span> <span class="fl">5</span>,</span>
+<span>  impute_method <span class="op">=</span> <span class="st">"medianImpute"</span>,</span>
 <span>  eval_times <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="fl">180</span>, <span class="fl">365</span>, <span class="fl">730</span><span class="op">)</span></span>
 <span><span class="op">)</span></span>
 <span></span>
 <span><span class="fu"><a href="https://rdrr.io/r/base/summary.html" class="external-link">summary</a></span><span class="op">(</span><span class="va">fit_surv</span><span class="op">)</span></span>
 <span></span>
-<span><span class="co"># Predict survival probabilities</span></span>
-<span><span class="fu"><a href="reference/predict_survival.html">predict_survival</a></span><span class="op">(</span><span class="va">fit_surv</span>, newdata <span class="op">=</span> <span class="va">lung</span><span class="op">[</span><span class="fl">1</span><span class="op">:</span><span class="fl">5</span>, <span class="op">]</span>, eval_times <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="fl">365</span>, <span class="fl">730</span><span class="op">)</span><span class="op">)</span></span>
-<span></span>
-<span><span class="co"># Predict risk scores</span></span>
-<span><span class="fu"><a href="reference/predict_risk.html">predict_risk</a></span><span class="op">(</span><span class="va">fit_surv</span>, newdata <span class="op">=</span> <span class="va">lung</span><span class="op">[</span><span class="fl">1</span><span class="op">:</span><span class="fl">5</span>, <span class="op">]</span><span class="op">)</span></span></code></pre></div>
+<span><span class="co"># Predict survival probabilities and risk scores on new predictors</span></span>
+<span><span class="fu"><a href="https://rdrr.io/r/stats/predict.html" class="external-link">predict</a></span><span class="op">(</span><span class="va">fit_surv</span>, newdata <span class="op">=</span> <span class="va">lung</span><span class="op">[</span><span class="fl">1</span><span class="op">:</span><span class="fl">5</span>, <span class="op">]</span>, type <span class="op">=</span> <span class="st">"survival"</span>, eval_time <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="fl">365</span>, <span class="fl">730</span><span class="op">)</span><span class="op">)</span></span>
+<span><span class="fu"><a href="https://rdrr.io/r/stats/predict.html" class="external-link">predict</a></span><span class="op">(</span><span class="va">fit_surv</span>, newdata <span class="op">=</span> <span class="va">lung</span><span class="op">[</span><span class="fl">1</span><span class="op">:</span><span class="fl">5</span>, <span class="op">]</span>, type <span class="op">=</span> <span class="st">"risk"</span><span class="op">)</span></span></code></pre></div>
 </div>
 <div class="section level2">
 <h2 id="advanced-options">Advanced Options<a class="anchor" aria-label="anchor" href="#advanced-options"></a>
 </h2>
-<div class="sourceCode" id="cb15"><pre class="downlit sourceCode r">
+<div class="sourceCode" id="cb16"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="va">fit</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/fastml.html">fastml</a></span><span class="op">(</span></span>
 <span>  data <span class="op">=</span> <span class="va">df</span>,</span>
 <span>  label <span class="op">=</span> <span class="st">"target"</span>,</span>
@@ -663,11 +677,11 @@
 <span>  <span class="co"># Algorithms and engines</span></span>
 <span>  algorithms <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"rand_forest"</span>, <span class="st">"xgboost"</span><span class="op">)</span>,</span>
 <span>  algorithm_engines <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/list.html" class="external-link">list</a></span><span class="op">(</span>rand_forest <span class="op">=</span> <span class="st">"ranger"</span>, xgboost <span class="op">=</span> <span class="st">"xgboost"</span><span class="op">)</span>,</span>
-<span>  engine_params <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/list.html" class="external-link">list</a></span><span class="op">(</span>xgboost <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/list.html" class="external-link">list</a></span><span class="op">(</span>nthread <span class="op">=</span> <span class="fl">4</span><span class="op">)</span><span class="op">)</span>,</span>
+<span>  engine_params <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/list.html" class="external-link">list</a></span><span class="op">(</span>xgboost <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/list.html" class="external-link">list</a></span><span class="op">(</span>xgboost <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/list.html" class="external-link">list</a></span><span class="op">(</span>nthread <span class="op">=</span> <span class="fl">4</span><span class="op">)</span><span class="op">)</span><span class="op">)</span>,</span>
 <span></span>
 <span>  <span class="co"># Resampling</span></span>
 <span>  resampling_method <span class="op">=</span> <span class="st">"cv"</span>,</span>
-<span>  cv_folds <span class="op">=</span> <span class="fl">10</span>,</span>
+<span>  folds <span class="op">=</span> <span class="fl">10</span>,</span>
 <span>  store_fold_models <span class="op">=</span> <span class="cn">TRUE</span>,</span>
 <span></span>
 <span>  <span class="co"># Tuning</span></span>
@@ -676,7 +690,8 @@
 <span>  tuning_iterations <span class="op">=</span> <span class="fl">30</span>,</span>
 <span></span>
 <span>  <span class="co"># Classification-specific</span></span>
-<span>  class_threshold <span class="op">=</span> <span class="st">"auto"</span>,          <span class="co"># auto-tune threshold</span></span>
+<span>  calibrate_probs <span class="op">=</span> <span class="st">"platt"</span>,         <span class="co"># OOF Platt or isotonic calibration</span></span>
+<span>  class_threshold <span class="op">=</span> <span class="st">"auto"</span>,          <span class="co"># OOF threshold tuning</span></span>
 <span>  multiclass_auc <span class="op">=</span> <span class="st">"macro_weighted"</span>, <span class="co"># prevalence-weighted AUC</span></span>
 <span></span>
 <span>  <span class="co"># Bootstrap confidence intervals</span></span>
@@ -702,7 +717,7 @@
 <h2 id="citation">Citation<a class="anchor" aria-label="anchor" href="#citation"></a>
 </h2>
 <p>If you use fastml in published work, please cite the package:</p>
-<div class="sourceCode" id="cb16"><pre class="downlit sourceCode r">
+<div class="sourceCode" id="cb17"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="fu"><a href="https://rdrr.io/r/utils/citation.html" class="external-link">citation</a></span><span class="op">(</span><span class="st">"fastml"</span><span class="op">)</span></span></code></pre></div>
 <p>The methodology behind guarded resampling — and a quantification, through Monte Carlo simulation and applied case studies, of how much preprocessing placement alone inflates measured performance — is described in the accompanying manuscript:</p>
 <blockquote>

@@ -1,7 +1,10 @@
 # Fast Machine Learning Function
 
-Trains and evaluates multiple classification or regression models
-automatically detecting the task based on the target variable type.
+Trains and evaluates multiple classification, regression, or survival
+models. The function automatically detects the task based on the target
+variable type, prevents preprocessing data leakage via guarded
+resampling, and supports hyperparameter tuning, out-of-fold probability
+calibration, and threshold optimization.
 
 ## Usage
 
@@ -33,6 +36,7 @@ fastml(
   engine_params = list(),
   metric = NULL,
   class_threshold = 0.5,
+  calibrate_probs = "none",
   algorithm_engines = NULL,
   use_parsnip_defaults = FALSE,
   warn_engine_defaults = TRUE,
@@ -145,20 +149,25 @@ fastml(
   A string specifying the resampling method for model evaluation.
   Default is `"cv"` (cross-validation) for classification/regression.
   Other options include `"none"`, `"boot"`, `"repeatedcv"`,
-  `"grouped_cv"`, `"blocked_cv"`, `"rolling_origin"`, and `"nested_cv"`.
-  For survival tasks, resampling is supported for parsnip-compatible
-  engines (e.g., censored/ranger, glmnet). Native survival engines
-  (flexsurv/rstpm2/custom xgboost) ignore resampling and will error if
-  custom resamples are supplied. When the task auto-detects survival and
-  `resampling_method` is omitted, it defaults to `"none"` so native
-  engines continue to run; set it explicitly to enable resampling for
-  parsnip survival fits. When `group_cols` is supplied (without
-  `block_col`) and `resampling_method` is omitted, it defaults to
-  `"grouped_cv"`, with a message, so that the folds keep groups intact
-  as the holdout does. Combining `group_cols` or `block_col` with a
-  method that builds folds from rows (`"cv"`, `"repeatedcv"`, `"boot"`,
-  `"validation_split"`, or, for `block_col`, `"nested_cv"`) issues a
-  warning, because those folds ignore the grouping or the time order.
+  `"validation_split"`, `"grouped_cv"`, `"blocked_cv"`,
+  `"rolling_origin"`, and `"nested_cv"`. For survival tasks, guarded
+  fold-local resampling (`"cv"`, `"repeatedcv"`, `"boot"`,
+  `"grouped_cv"`, `"blocked_cv"`, `"rolling_origin"`,
+  `"validation_split"`, or custom `resamples`) is supported for both
+  parsnip-compatible and native survival engines (`cox_ph`,
+  `stratified_cox`, `survreg`, `parametric_surv`, `piecewise_exp`,
+  `royston_parmar`, and `xgboost_aft`); `"nested_cv"` is not yet
+  supported for survival tasks. When `task` is (or auto-detects as)
+  `"survival"` and `resampling_method` is omitted, it defaults to
+  `"none"` for backward compatibility; set `resampling_method`
+  explicitly to enable guarded resampling for survival models. When
+  `group_cols` is supplied (without `block_col`) and `resampling_method`
+  is omitted, it defaults to `"grouped_cv"`, with a message, so that the
+  folds keep groups intact as the holdout does. Combining `group_cols`
+  or `block_col` with a method that builds folds from rows (`"cv"`,
+  `"repeatedcv"`, `"boot"`, `"validation_split"`, or, for `block_col`,
+  `"nested_cv"`) issues a warning, because those folds ignore the
+  grouping or the time order.
 
 - folds:
 
@@ -304,7 +313,9 @@ fastml(
 
   Default is `NULL`, in which case the package defaults documented in
   [`availableMethods`](https://selcukorkmaz.github.io/fastml/reference/availableMethods.md)
-  and the package vignette are used.
+  and
+  [`get_default_params`](https://selcukorkmaz.github.io/fastml/reference/get_default_params.md)
+  are used.
 
 - engine_params:
 
@@ -326,12 +337,30 @@ fastml(
 - class_threshold:
 
   For binary classification, controls how class probabilities are
-  converted into hard class predictions during holdout evaluation. The
-  default is `0.5` (standard threshold). Numeric values in (0, 1) set a
-  fixed threshold. Use `"auto"` to tune a threshold on training data to
-  maximize F1, or specify a metric name (e.g., `"sens"`, `"spec"`,
-  `"youden"`) to optimize for that metric. Use `"model"` to keep the
-  model's default predictions.
+  converted into hard class predictions during holdout evaluation and in
+  [`predict.fastml`](https://selcukorkmaz.github.io/fastml/reference/predict.fastml.md).
+  The default is `0.5` (standard threshold). Numeric values in (0, 1)
+  set a fixed threshold. Use `"auto"` to tune a threshold to maximize F1
+  (or the selected class metric), or specify a metric name (e.g.,
+  `"sens"`, `"spec"`, `"precision"`, `"f_meas"`, `"accuracy"`,
+  `"youden"`) to optimize for that metric. When resampling is enabled,
+  threshold tuning is performed strictly on out-of-fold predictions to
+  avoid in-sample overfitting; when resampling is disabled
+  (`resampling_method = "none"`), it falls back to in-sample training
+  predictions with a warning. Use `"model"` to keep the model's default
+  predictions.
+
+- calibrate_probs:
+
+  Character string controlling post-hoc out-of-fold probability
+  calibration for binary classification models. One of `"none"`
+  (default), `"platt"` (logistic / Platt scaling), or `"isotonic"`
+  (isotonic regression via pool-adjacent-violators). Calibrators are
+  fitted strictly on out-of-fold predictions from guarded resampling,
+  evaluated on the holdout set, and applied automatically in
+  [`predict.fastml`](https://selcukorkmaz.github.io/fastml/reference/predict.fastml.md).
+  Requires binary classification and resampling
+  (`resampling_method != "none"` or supplied `resamples`).
 
 - algorithm_engines:
 
@@ -434,7 +463,10 @@ fastml(
 
 - summaryFunction:
 
-  A custom summary function for model evaluation. Default is `NULL`.
+  A custom classification metric function (passed to
+  [`yardstick::new_class_metric()`](https://yardstick.tidymodels.org/reference/new-metric.html))
+  for model evaluation. Only supported for classification tasks. Default
+  is `NULL`.
 
 - use_default_tuning:
 
@@ -611,18 +643,15 @@ fastml(
 An object of class `fastml` containing the best model, performance
 metrics, and other information. Among its components, `resampling_plan`
 records the resampling design that was used, `preprocessor` the
-preprocessing specification, and `tuning_grid` the tuning grid that was
-actually searched, listed per algorithm and engine with each parameter
-marked as coming from the user or from the package defaults.
+preprocessing specification, `oof_predictions` the out-of-fold
+assessment predictions per model (when resampling is enabled),
+`calibrators` any fitted out-of-fold probability calibrators,
+`class_thresholds` the resolved binary classification thresholds per
+model, and `tuning_grid` the tuning grid that was actually searched,
+listed per algorithm and engine with each parameter marked as coming
+from the user or from the package defaults.
 
 ## Details
-
-Fast Machine Learning Function
-
-Trains and evaluates multiple classification or regression models. The
-function automatically detects the task based on the target variable
-type and can perform advanced hyperparameter tuning using various tuning
-strategies.
 
 Model selection is based exclusively on resampling metrics
 (cross-validation or nested CV). The holdout split is reserved for final
@@ -634,7 +663,7 @@ Macro treats each class equally, while macro_weighted weights by class
 prevalence and can change model rankings on imbalanced data. Keep the
 same setting when comparing runs.
 
-\## Tuning: Speed vs Robustness Trade-offs
+### Tuning: Speed vs Robustness Trade-offs
 
 Hyperparameter tuning involves a fundamental trade-off between
 computational cost and the likelihood of finding optimal
@@ -651,7 +680,7 @@ this trade-off explicit:
 
 \*Grid size shown for 5 tunable parameters (levels^5)
 
-\*\*Recommendations:\*\*
+**Recommendations:**
 
 - Start with `tuning_complexity = "quick"` during development
 
@@ -698,30 +727,57 @@ calling fastml:
 ## Examples
 
 ``` r
-# \donttest{
-# Example 1: Using the iris dataset for binary classification (excluding 'setosa')
-data(iris)
-iris <- iris[iris$Species != "setosa", ]  # Binary classification
-iris$Species <- factor(iris$Species)
-
-# Define a custom tuning grid for the ranger engine
-tune <- list(
-  rand_forest = list(
-    ranger = list(mtry = c(1, 3))
-  )
-)
-
-# Train models with custom tuning
-model <- fastml(
-  data = iris,
+# Quick binary classification example using only core Imports
+iris_bin <- iris[iris$Species != "setosa", ]
+iris_bin$Species <- factor(iris_bin$Species)
+fit <- fastml(
+  data = iris_bin,
   label = "Species",
-  algorithms = "rand_forest",
-  tune_params = tune,
-  use_default_tuning = TRUE
+  algorithms = "logistic_reg",
+  resampling_method = "cv",
+  folds = 3,
+  seed = 42
 )
+#> Warning: glm.fit: algorithm did not converge
+#> Warning: glm.fit: fitted probabilities numerically 0 or 1 occurred
+#> Warning: glm.fit: algorithm did not converge
+#> Warning: glm.fit: fitted probabilities numerically 0 or 1 occurred
+#> Warning: glm.fit: algorithm did not converge
+#> Warning: glm.fit: fitted probabilities numerically 0 or 1 occurred
+#> Warning: glm.fit: algorithm did not converge
+#> Warning: glm.fit: fitted probabilities numerically 0 or 1 occurred
+print(fit)
+#> fastml object
+#>   Task:        classification (binary; positive class: 'versicolor')
+#>   Data:        80 train / 20 test rows
+#>   Resampling:  cv [v=3, repeats=1, strata=Species]
+#>   Models:      1 trained (logistic_reg (glm))
+#>   Selection:   resampling by roc_auc
+#>   Best model:  logistic_reg (glm)
+#>                CV roc_auc:       0.9579 (SD 0.0374)
+#>                Holdout roc_auc:  0.9000
+#> 
+#> Use summary(x) for tables, collect_metrics(x) for tidy metrics, or compare_models(x) for fold comparisons.
 
-# View model summary
-summary(model)
+# \donttest{
+# Example with custom tuning for the ranger engine (Suggests)
+if (requireNamespace("ranger", quietly = TRUE)) {
+  tune <- list(
+    rand_forest = list(
+      ranger = list(mtry = c(1, 3))
+    )
+  )
+  model <- fastml(
+    data = iris_bin,
+    label = "Species",
+    algorithms = "rand_forest",
+    tune_params = tune,
+    use_default_tuning = TRUE,
+    folds = 3,
+    seed = 42
+  )
+  summary(model)
+}
 #> 
 #> ===== fastml Model Summary =====
 #> Task: classification 
@@ -733,7 +789,7 @@ summary(model)
 #> -------------------------------------------------------- 
 #> Model         Engine  ROC AUC (CV mean)  ROC AUC (CV SD) 
 #> -------------------------------------------------------- 
-#> rand_forest†  ranger  0.9938             0.0198          
+#> rand_forest†  ranger  0.9931             0.0074          
 #> -------------------------------------------------------- 
 #> † Selected based on mean ROC AUC across CV folds
 #> 
@@ -743,15 +799,15 @@ summary(model)
 #> ------------------------------------------------------------------------------------------------------------------------- 
 #> Model        Engine  Accuracy  F1 Score  Kappa  Precision  Sensitivity  Specificity  ROC AUC  Logloss  Brier Score  ECE   
 #> ------------------------------------------------------------------------------------------------------------------------- 
-#> rand_forest  ranger  0.900     0.889     0.800  1.000      0.800        1.000        1.000    0.166    0.049        0.118 
+#> rand_forest  ranger  0.950     0.952     0.900  0.909      1.000        0.900        1.000    0.135    0.047        0.095 
 #> ------------------------------------------------------------------------------------------------------------------------- 
 #> 
 #> Best Model hyperparameters:
 #> 
 #> Model: rand_forest (ranger) 
-#>   mtry: 1
-#>   trees: 150
-#>   min_n: 2
+#>   mtry: 3
+#>   trees: 200
+#>   min_n: 5
 #> 
 #> Tuning grid searched (values as passed to the engine):
 #> 
@@ -769,10 +825,8 @@ summary(model)
 #> ---------------------------
 #>             Truth
 #> Prediction   versicolor virginica
-#>   versicolor          8         0
-#>   virginica           2        10
+#>   versicolor         10         1
+#>   virginica           0         9
 #> 
-
-
-  # }
+# }
 ```

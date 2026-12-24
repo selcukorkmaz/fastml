@@ -17,12 +17,12 @@ Source:
 
 Korkmaz S, Goksuluk D, Karaismailoglu E (2026). *fastml: Guarded
 Resampling Workflows for Leakage-Aware Machine Learning in R*. R package
-version 0.7.10, <https://selcukorkmaz.github.io/fastml-tutorial/>.
+version 0.8.0, <https://selcukorkmaz.github.io/fastml-tutorial/>.
 
     @Manual{,
       title = {fastml: Guarded Resampling Workflows for Leakage-Aware Machine Learning in R},
       author = {Selcuk Korkmaz and Dincer Goksuluk and Eda Karaismailoglu},
       year = {2026},
-      note = {R package version 0.7.10},
+      note = {R package version 0.8.0},
       url = {https://selcukorkmaz.github.io/fastml-tutorial/},
     }

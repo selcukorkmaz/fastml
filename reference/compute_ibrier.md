@@ -14,7 +14,7 @@ compute_ibrier(
   status_vec,
   tau,
   censor_eval_fn,
-  normalize_by = c("non_missing", "n"),
+  normalize_by = c("n", "non_missing"),
   include_zero = TRUE
 )
 ```
@@ -49,9 +49,10 @@ compute_ibrier(
 
 - normalize_by:
 
-  Character string specifying how to normalize Brier scores. Use
-  `"non_missing"` (default) to divide by the number of non-missing
-  contributions or `"n"` to divide by the total sample size.
+  Character string specifying how to normalize Brier scores. Use `"n"`
+  (default, Graf's IPCW estimator) to divide by the number of evaluable
+  subjects, or `"non_missing"` to divide only by subjects with non-zero
+  IPCW weight.
 
 - include_zero:
 

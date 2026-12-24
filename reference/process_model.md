@@ -32,7 +32,9 @@ process_model(
   metrics = NULL,
   summaryFunction = NULL,
   precomputed_predictions = NULL,
-  multiclass_auc = "macro"
+  multiclass_auc = "macro",
+  calibrator = NULL,
+  resolved_threshold = NULL
 )
 ```
 
@@ -69,8 +71,11 @@ process_model(
   For binary classification, controls how class probabilities are
   converted into hard class predictions. The default is \`0.5\`
   (standard threshold). Numeric values in (0, 1) set a fixed threshold.
-  Use \`"auto"\` to tune a threshold on training data to maximize F1;
-  use \`"model"\` to keep the model's default predictions.
+  Use \`"auto"\` (or \`"f1"\`, \`"youden"\`, \`"balanced_accuracy"\`,
+  \`"sens_spec"\`) to tune a threshold, or \`"model"\` to keep the
+  model's default predictions. When \`resolved_threshold\` is provided
+  (for example from out-of-fold tuning), it takes precedence over
+  in-sample tuning via \`class_threshold\`.
 
 - start_col:
 
@@ -154,9 +159,8 @@ process_model(
 
 - precomputed_predictions:
 
-  Optional data frame or nested list of previously generated predictions
-  (per algorithm/engine) to reuse instead of re-predicting; primarily
-  used when combining results across engines.
+  Reserved for internal API compatibility (currently unused; predictions
+  are computed directly from the fitted model).
 
 - multiclass_auc:
 
@@ -164,6 +168,17 @@ process_model(
   (default, tidymodels) or \`"macro_weighted"\`. Macro weights each
   class equally, while macro_weighted weights by class prevalence and
   can change model rankings on imbalanced data.
+
+- calibrator:
+
+  Optional `fastml_calibrator` fitted on out-of-fold predictions to
+  recalibrate binary class probabilities before evaluation.
+
+- resolved_threshold:
+
+  Optional list specifying a pre-resolved binary classification
+  threshold (with elements `value`, `metric`, and `source`), typically
+  estimated on out-of-fold predictions.
 
 ## Value
 

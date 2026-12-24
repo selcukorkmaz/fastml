@@ -1,5 +1,6 @@
 <urlset xmlns = 'http://www.sitemaps.org/schemas/sitemap/0.9'>
 <url><loc>https://selcukorkmaz.github.io/fastml/404.html</loc></url>
+<url><loc>https://selcukorkmaz.github.io/fastml/AGENTS.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/CODE_OF_CONDUCT.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/CONTRIBUTING.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/LICENSE-text.html</loc></url>
@@ -13,7 +14,10 @@
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/availableMethods.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/build_survfit_matrix.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/clamp01.html</loc></url>
+<url><loc>https://selcukorkmaz.github.io/fastml/reference/collect_metrics.fastml.html</loc></url>
+<url><loc>https://selcukorkmaz.github.io/fastml/reference/collect_predictions.fastml.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/compare_defaults.html</loc></url>
+<url><loc>https://selcukorkmaz.github.io/fastml/reference/compare_models.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/compute_ibrier.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/compute_rmst_difference.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/compute_survreg_matrix.html</loc></url>
@@ -33,6 +37,7 @@
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/extract_survreg_components.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/fastexplain.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/fastexplore.html</loc></url>
+<url><loc>https://selcukorkmaz.github.io/fastml/reference/fastml-reexports.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/fastml.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/fastml_compute_holdout_results.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/fastml_guard_validate_indices.html</loc></url>
@@ -61,12 +66,15 @@
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/load_model.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/map_brier_values.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/plot.fastml.html</loc></url>
+<url><loc>https://selcukorkmaz.github.io/fastml/reference/plot.fastml_comparison.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/plot.fastml_stability.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/plot_ice.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/predict.fastml.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/predict_model.model_fit.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/predict_risk.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/predict_survival.html</loc></url>
+<url><loc>https://selcukorkmaz.github.io/fastml/reference/print.fastml.html</loc></url>
+<url><loc>https://selcukorkmaz.github.io/fastml/reference/print.fastml_comparison.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/print.fastml_stability.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/print_default_differences.html</loc></url>
 <url><loc>https://selcukorkmaz.github.io/fastml/reference/print_tuning_presets.html</loc></url>

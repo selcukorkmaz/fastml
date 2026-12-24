@@ -52,7 +52,13 @@ afterwards (SHAP, LIME, ALE, ICE, surrogates, counterfactuals).
 
 ## Inspect results
 
-Summaries, plots, and accessors for a fitted fastml object.
+Summaries, plots, model comparisons, and tidy accessors for a fitted
+fastml object.
+
+- [`print(`*`<fastml>`*`)`](https://selcukorkmaz.github.io/fastml/reference/print.fastml.md)
+  :
+
+  Print Method for `fastml` Objects
 
 - [`summary(`*`<fastml>`*`)`](https://selcukorkmaz.github.io/fastml/reference/summary.fastml.md)
   : Summary Function for fastml (Using yardstick for ROC Curves)
@@ -61,6 +67,29 @@ Summaries, plots, and accessors for a fitted fastml object.
   :
 
   Plot Methods for `fastml` Objects
+
+- [`collect_metrics(`*`<fastml>`*`)`](https://selcukorkmaz.github.io/fastml/reference/collect_metrics.fastml.md)
+  :
+
+  Collect Tidy Performance Metrics from a `fastml` Object
+
+- [`collect_predictions(`*`<fastml>`*`)`](https://selcukorkmaz.github.io/fastml/reference/collect_predictions.fastml.md)
+  :
+
+  Collect Tidy Predictions from a `fastml` Object
+
+- [`compare_models()`](https://selcukorkmaz.github.io/fastml/reference/compare_models.md)
+  : Paired Statistical Comparison of Resampled Models
+
+- [`print(`*`<fastml_comparison>`*`)`](https://selcukorkmaz.github.io/fastml/reference/print.fastml_comparison.md)
+  :
+
+  Print Method for `fastml_comparison` Objects
+
+- [`plot(`*`<fastml_comparison>`*`)`](https://selcukorkmaz.github.io/fastml/reference/plot.fastml_comparison.md)
+  :
+
+  Plot Method for `fastml_comparison` Objects
 
 - [`plot(`*`<fastml_stability>`*`)`](https://selcukorkmaz.github.io/fastml/reference/plot.fastml_stability.md)
   : Plot method for fastml_stability objects

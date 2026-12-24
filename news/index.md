@@ -1,71 +1,8 @@
 # Changelog
 
-## fastml version 0.7.10
-
-CRAN release: 2026-08-28
+## fastml version 0.8.0
 
 ### Breaking changes
-
-- **`time_varying_cox` has been withdrawn.** It required start-stop
-  interval input, which the evaluation path does not accept, so the
-  model could be fitted but never scored. It no longer appears in
-  `availableMethods("survival")`, and a request for it by name now stops
-  with an error naming the reason and pointing to `cox_ph` and
-  `stratified_cox`. Advertising a learner that cannot produce a result
-  is worse than not offering it. Code that named it previously received
-  a fitted model with no metrics.
-
-- **Requesting resampling or tuning for `xgboost_aft` is now an error
-  rather than a warning.** parsnip exposes no `censored regression` mode
-  for xgboost, so the family cannot be fitted through a workflow.
-  Previously the request warned and then fitted natively with resampling
-  silently disabled, which returned a `fastml` object carrying no
-  fold-level results for a user who had explicitly asked for them. The
-  request is now refused. This is the same contract every other natively
-  fitted survival family already followed.
-
-- **Values in `tune_params` are now candidate values, not the endpoints
-  of a range.** A vector of length two was previously read as an
-  interval and interpolated across `grid_levels`, while a vector of
-  length three or more was read as an explicit set. Nothing but the
-  length distinguished them, so a single call could contain
-  `mixture = c(0, 0.5, 1)` meaning three values and `min_n = c(20, 50)`
-  meaning an interval, which is not what the code appears to say. Every
-  value supplied through `tune_params` is now searched as written,
-  whatever the number of values, and the parameter’s range is widened
-  where a requested value falls outside a package default. The package’s
-  own default ranges are unchanged and are still interpolated, so
-  results obtained without a `tune_params` argument are unaffected.
-
-- **`bootstrap_ci` now defaults to `FALSE`.** The interval it produces
-  resamples the held-out predictions of a single fitted model, so it
-  describes uncertainty from the evaluation sample conditional on that
-  fit and excludes training, tuning and model-selection variability.
-  Read as ordinary uncertainty about model performance, which is how a
-  reader of a `.lower`/`.upper` column will read it, it overstates
-  precision. Computing it also dominated run time, accounting for about
-  85% of the elapsed time of a Cox fit to the `rotterdam` data, which
-  falls from roughly 19 seconds to roughly 2.9 seconds with it disabled,
-  and [`summary()`](https://rdrr.io/r/base/summary.html) did not display
-  the result unless `show_ci = TRUE` was passed, so the cost was paid on
-  every fit for output that was not shown. Set `bootstrap_ci = TRUE` to
-  restore the previous behaviour. With it off, `.lower` and `.upper` are
-  `NA` and `.n_boot` is zero, so nothing in the performance table reads
-  as an interval that was not computed. When intervals are displayed,
-  [`summary()`](https://rdrr.io/r/base/summary.html) now prints the
-  estimand above the table so the qualification travels with the
-  numbers.
-
-- **Regression results now report `rsq_trad` alongside `rsq`.**
-  [`yardstick::rsq()`](https://yardstick.tidymodels.org/reference/rsq.html)
-  is squared Pearson correlation and is invariant to location and scale,
-  so it cannot see a prediction that is biased or mis-dispersed.
-  `rsq_trad()` is one minus the residual sum of squares over the total
-  sum of squares, which is the quantity most readers assume when they
-  see an R-squared in a results table. The two agree when predictions
-  are unbiased and correctly scaled and diverge when they are not, so
-  the gap between them is a calibration diagnostic. Code that reads the
-  regression metrics table by column position will need updating.
 
 - **`group_cols` without a `resampling_method` now gives grouped
   folds.** The holdout split honoured `group_cols`, but the default
@@ -83,36 +20,260 @@ CRAN release: 2026-08-28
   previous folds, which now warns (below). Regression tests are in
   `tests/testthat/test-structure-defaults.R`.
 
+- **Binary `class_threshold` tuning now uses out-of-fold predictions and
+  is honoured by [`predict()`](https://rdrr.io/r/stats/predict.html).**
+  Previously, `class_threshold = "auto"` (or `"youden"`, `"f_meas"`,
+  etc.) tuned the classification cutoff on in-sample training
+  predictions—which is biased on flexible models such as random forests
+  or boosted trees—and `predict.fastml(..., type = "class")` did not
+  apply the stored threshold. When resampling is enabled, threshold
+  tuning is now performed strictly on out-of-fold predictions
+  (`source = "oof"` in `fit$class_thresholds`), and
+  `predict.fastml(..., type = "class")` honours both OOF-tuned and
+  non-default fixed thresholds. When `resampling_method = "none"`, tuned
+  thresholds fall back to in-sample training predictions with an
+  explicit warning.
+
 ### New features
 
-- **The tuning grid that was actually searched is recorded and
-  printed.** The fitted object gains a `tuning_grid` component listing,
-  per algorithm and engine, each tuned parameter, the values that were
-  searched on the parameter’s natural scale, and whether the parameter
-  came from the user or from the package defaults.
-  [`summary()`](https://rdrr.io/r/base/summary.html) prints it under the
-  new `type = "grid"`, which is included in the default `type = "all"`.
-  Reporting only the selected configuration cannot reveal a grid that
-  differs from the one requested, because a selected value looks
-  identical whether the user named it or the package interpolated it,
-  which is how the scale defect below survived.
-  [`?fastml`](https://selcukorkmaz.github.io/fastml/reference/fastml.md)
-  documents the scale and the range semantics of `tune_params`
-  explicitly rather than leaving them to be inferred.
+- **Out-of-fold (OOF) predictions and OOF probability calibration.**
+  Guarded resampling (`cv`, `repeatedcv`, `boot`, `grouped_cv`,
+  `blocked_cv`, `rolling_origin`, `validation_split`, and outer splits
+  of `nested_cv`) now stores assessment-fold predictions in
+  `fit$oof_predictions` with `.fold` and `.row_id` tracking. A new
+  `calibrate_probs` argument in
+  [`fastml()`](https://selcukorkmaz.github.io/fastml/reference/fastml.md)
+  (`"none"`, `"platt"`, or `"isotonic"`) fits binary probability
+  calibrators strictly on out-of-fold predictions using Platt (1999) /
+  Lin–Lin–Weng (2007) target-smoothed logistic scaling
+  (`stats::glm(..., family = quasibinomial())`) or isotonic regression
+  ([`stats::isoreg()`](https://rdrr.io/r/stats/isoreg.html)), evaluates
+  calibrated probabilities on the holdout set, and applies them
+  automatically in
+  [`predict.fastml()`](https://selcukorkmaz.github.io/fastml/reference/predict.fastml.md)
+  (with `calibrated = FALSE` available to inspect raw probabilities and
+  raw-scale thresholds). When both `calibrate_probs` and tuned
+  `class_threshold` are enabled, threshold optimization uses
+  leave-one-fold-out cross-fitted calibration so the calibrator and
+  threshold never double-dip on the same observations. Requesting
+  calibration without resampling or outside binary classification is
+  refused with an informative error. Regression tests are in
+  `tests/testthat/test-oof-calibration-threshold.R`.
 
-- **`stratified_cox` strata are now named through a `strata_cols`
-  argument.** Strata were previously identified by a naming convention,
-  any column whose name began with `strata`. A convention that
-  determines model structure but appears nowhere in the function
-  signature is not discoverable, and a user who named a column
-  `stratum_site` got an unstratified fit with no indication.
-  `fastml(..., strata_cols = "site")` is now the documented interface;
-  the `strata` prefix is still recognised, so existing code is
-  unaffected. Naming a column that is not present in the data is an
-  error, and requesting `stratified_cox` with no strata at all is an
-  error rather than a silent skip.
+- **Guarded fold-local resampling for native survival engines.** All
+  native survival learners (`xgboost_aft`, `stratified_cox`,
+  `parametric_surv`, `piecewise_exp`, `royston_parmar`, and native
+  `cox_ph`/`survreg`) now support guarded resampling (`cv`,
+  `repeatedcv`, `boot`, `grouped_cv`, `blocked_cv`, `rolling_origin`,
+  `validation_split`, and custom `resamples`). Within every resampling
+  split, the preprocessing recipe is prepped exclusively on
+  `analysis(split)` (including fold-local break quantiles for
+  `piecewise_exp` and fold-local `base_score` anchoring for
+  `xgboost_aft`) and evaluated on `assessment(split)`, enabling
+  cross-validated comparison of parsnip and native survival engines in
+  the same
+  [`fastml()`](https://selcukorkmaz.github.io/fastml/reference/fastml.md)
+  call. `xgboost_aft` also supports explicit candidate grid tuning
+  through `tune_params` under guarded resampling. Regression tests are
+  in `tests/testthat/test-native-survival-resampling.R`.
+
+- **Paired statistical model comparison
+  ([`compare_models()`](https://selcukorkmaz.github.io/fastml/reference/compare_models.md)).**
+  Added
+  [`compare_models()`](https://selcukorkmaz.github.io/fastml/reference/compare_models.md)
+  with
+  [`print.fastml_comparison()`](https://selcukorkmaz.github.io/fastml/reference/print.fastml_comparison.md)
+  and
+  [`plot.fastml_comparison()`](https://selcukorkmaz.github.io/fastml/reference/plot.fastml_comparison.md)
+  to statistically compare resampled models across shared folds. Uses
+  the Nadeau and Bengio (2003) variance-corrected resampled *t*-test by
+  default (accounting for fold overlap via
+  `r = mean(n_assess / n_analysis)`) or a paired Wilcoxon signed-rank
+  test (reporting the Hodges–Lehmann `estimate` and verifying achieved
+  CI coverage), with confidence intervals, multiple-testing adjustment
+  (`p_adjust`), metric-direction-aware `favors` reporting, and a ggplot2
+  forest plot.
+
+- **Concise
+  [`print.fastml()`](https://selcukorkmaz.github.io/fastml/reference/print.fastml.md)
+  and tidy
+  [`collect_metrics()`](https://selcukorkmaz.github.io/fastml/reference/fastml-reexports.md)
+  /
+  [`collect_predictions()`](https://selcukorkmaz.github.io/fastml/reference/fastml-reexports.md)
+  accessors.** Added
+  [`print.fastml()`](https://selcukorkmaz.github.io/fastml/reference/print.fastml.md)
+  so printing a fitted object shows a compact summary instead of raw
+  list internals. Added S3 methods
+  `collect_metrics.fastml(source = c("holdout", "cv", "folds"))` and
+  `collect_predictions.fastml(source = c("holdout", "oof"))`
+  (re-exporting the `tune` generics for zero masking conflicts with
+  `tidymodels`) returning consistent tibbles across single-engine,
+  multi-engine, and nested-CV fits. Regression tests are in
+  `tests/testthat/test-inspect-and-compare.R`.
 
 ### Bug fixes
+
+- **Corrected Uno’s C-index, Graf IPCW Brier/IBS normalization, parsnip
+  `cox_ph` risk orientation, and `summary(brier_times = ...)`
+  matching.**
+  [`compute_uno_c_index()`](https://selcukorkmaz.github.io/fastml/reference/compute_uno_c_index.md)
+  now retains comparable pairs whose later subject survives beyond `tau`
+  (applying the `time <= tau` truncation only to the index event);
+  [`compute_ibrier()`](https://selcukorkmaz.github.io/fastml/reference/compute_ibrier.md)
+  now uses Graf et al. (1999) normalization by `n` (with subjects
+  censored prior to `t` contributing zero weight) rather than inflating
+  scores by dividing by the non-zero-weight count;
+  `predict(..., type = "risk")` and evaluation paths now negate
+  parsnip/censored `proportional_hazards` (`coxph`/`coxnet`) and
+  `survival_reg` linear predictors so higher risk consistently implies
+  worse survival; and `summary.fastml(brier_times = ...)` now
+  interpolates custom horizons from the stored Brier curve whenever no
+  stored quartile horizon matches within tolerance instead of silently
+  snapping to the nearest stored horizon.
+
+- **Fixed default parameter scales, engine registries, tuning grids,
+  nested-CV grid levels, and `LiblineaR` `logistic_reg`.** Fixed
+  natural-scale defaults for `decision_tree` (`cost_complexity = 0.01`)
+  and `mlp` (`brulee` `learn_rate = 0.1`), log10-scale tuning ranges for
+  `multinom_reg`, strictly positive `smoothness` (`c(0.1, 2)`) for
+  `naive_Bayes` (`klaR`), untuned `multinom_reg(engine = "glmnet")`
+  penalty defaults, `defaults_registry` parsnip defaults (`"nnet"` for
+  `multinom_reg` and `mlp`), `define_xgboost_spec()` positional
+  arguments so default `mtry` scales with predictor count, `nested_cv`
+  per-parameter `fastml_grid_levels()` so user-supplied tuning
+  candidates beyond `grid_levels` are no longer dropped,
+  `tuning_complexity` range scaling via
+  [`get_tuning_params_for_complexity()`](https://selcukorkmaz.github.io/fastml/reference/get_tuning_params_for_complexity.md),
+  3+ class `logistic_reg` -\> `multinom_reg` migration preserving
+  `algorithm_engines` and `tune_params`, and
+  `logistic_reg(engine = "LiblineaR")` probability evaluation and tuning
+  (`mixture = 0`).
+
+- **Fixed classification, explainability, plotting, exploration,
+  security guard, and edge-case bugs.** Aligned
+  [`explain_stability()`](https://selcukorkmaz.github.io/fastml/reference/explain_stability.md)
+  binary scoring with `event_class` and dropped `group_cols`/`block_col`
+  structural columns; preserved multiclass factors in
+  [`explain_dalex()`](https://selcukorkmaz.github.io/fastml/reference/explain_dalex.md)
+  variable importance, wired `grid_size` to
+  `DALEX::model_profile(grid_points = ...)`, and made
+  DALEX/counterfactual plot axis labels task-aware; fixed
+  [`plot_ice()`](https://selcukorkmaz.github.io/fastml/reference/plot_ice.md)
+  to predict via the parsnip workflow fit (fixing `ranger` crashes and
+  `glm` probability scale); passed explicit `levels` and
+  `direction = "<"` to
+  [`pROC::roc()`](https://rdrr.io/pkg/pROC/man/roc.html) in
+  `plot.fastml(type = "roc")`; fixed `plot.fastml(type = "bar")` under
+  `bootstrap_ci = TRUE` to produce one row per model/engine; faceted
+  multiclass
+  [`explain_ale()`](https://selcukorkmaz.github.io/fastml/reference/explain_ale.md)
+  plots by `.class`; prevented case-only class names (e.g. `"A"` vs
+  `"a"`) from colliding on probability columns; rejected custom
+  `resamples` whose source data leaks holdout rows; updated
+  `learning_curve = TRUE` to preserve temporal/group/strata structure
+  across `grouped_cv`, `blocked_cv`, `rolling_origin`, and
+  `stratified_cox`; fixed `fastml_env_inherits_global()` in
+  `security_guards.R` so valid package functions (e.g.,
+  [`stats::median`](https://rdrr.io/r/stats/median.html) in
+  `step_impute_roll`) are accepted while global data frame references
+  and `<<-` sandbox escapes are blocked; fixed
+  [`fastexplore()`](https://selcukorkmaz.github.io/fastml/reference/fastexplore.md)
+  for single-NA-column frames, constant numeric columns, and
+  `date_time_cols`; fixed
+  [`get_best_model_idx()`](https://selcukorkmaz.github.io/fastml/reference/get_best_model_idx.md)
+  when metrics contain `NA`; deduplicated colliding cleaned column names
+  in
+  [`sanitize()`](https://selcukorkmaz.github.io/fastml/reference/sanitize.md);
+  and eliminated spurious stratification warnings when
+  `group_cols`/`block_col` use default `stratify` or when groups span
+  multiple outcome strata.
+
+- **Corrected `xgboost_aft` log-time predictions, extreme-value survival
+  probabilities, and [`summary()`](https://rdrr.io/r/base/summary.html)
+  compatibility with `xgboost >= 3.0`.** Internal evaluation blocks
+  previously called `predict(booster, dtest)` without
+  `outputmargin = TRUE` (returning `exp(mu)` instead of log-time `mu`,
+  which broke AFT survival probabilities, IBS, and median survival
+  times) and did not handle `"normal"`/`"extreme"` distributions
+  consistently; they now delegate to `fastml_xgb_predict_lp()` and
+  `fastml_aft_survival_prob()` (with the Weibull minimum-extreme-value
+  survival function `exp(-exp(z))`).
+  [`summary.fastml()`](https://selcukorkmaz.github.io/fastml/reference/summary.fastml.md)
+  also uses
+  [`xgboost::xgb.get.num.boosted.rounds()`](https://rdrr.io/pkg/xgboost/man/xgb.get.num.boosted.rounds.html)
+  so it no longer errors on `xgboost >= 3.0`.
+
+- **Fixed survival probability matrices and risk orientation across
+  native and parsnip survival models.** Properly vectorized
+  `piecewise_exp` `flexsurv` custom distribution functions across
+  observation-level parameters in log-space; split concatenated
+  `survfit` curves by `fit$strata` for `stratified_cox` and handled
+  unseen factor/strata levels without misaligning rows; delegated native
+  `cox_ph` and `survreg` survival curves to
+  [`survfit()`](https://rdrr.io/pkg/survival/man/survfit.html)/[`compute_survreg_matrix()`](https://selcukorkmaz.github.io/fastml/reference/compute_survreg_matrix.md);
+  derived `flexsurvreg` risk scores from preprocessed predictors;
+  negated `survreg` / parsnip `survival_reg` linear predictors so higher
+  risk consistently implies worse survival; passed `reverse = TRUE` to
+  [`survival::concordance()`](https://rdrr.io/pkg/survival/man/concordance.html)
+  (removing the direction-mirroring workaround); guarded the
+  `cor(risk, surv_prob)` alignment check against floating-point noise;
+  and marked survival outcome columns with `bake = FALSE` so deployment
+  [`predict()`](https://rdrr.io/r/stats/predict.html) succeeds without
+  `time`/`status` columns.
+
+- **Fixed `event_class = "second"` probability metrics during tuning and
+  nested CV.** `fastml_configured_roc_auc()`,
+  `fastml_configured_logloss()`, `fastml_configured_brier_score()`, and
+  `fastml_configured_ece()` now locate the second-level probability
+  column across `data` even when
+  [`yardstick::metric_set()`](https://yardstick.tidymodels.org/reference/metric_set.html)
+  only forwards the first-level column through `...`, and
+  `fastml_run_nested_cv()` now uses unique repeat+fold labels
+  (`Repeat_Fold`) and forwards `summaryFunction`.
+
+- **Fixed
+  [`fastml()`](https://selcukorkmaz.github.io/fastml/reference/fastml.md)
+  display-name parsing, multi-engine handling, plotting, and pre-split
+  validation.** Canonicalized `best_model_name` for `xgboost_aft` and
+  `rand_forest_survival` (fixing broken parenthesized splits); preserved
+  engine keys when one engine in a multi-engine specification fails;
+  fixed `plot.fastml(type = "bar")` to include `Logloss`, `Brier Score`,
+  `ECE`, and custom metrics without `<NA>` facets; fixed `logistic_reg`
+  natural-scale default penalties (`0.01`/`0.001`) for `glmnet`,
+  `brulee`, and `LiblineaR`; added pre-split `train_data`/`test_data` NA
+  and label validation parity; injected `Surv` responses into custom
+  survival `resamples`; migrated survival alias keys across
+  `algorithm_engines`/`engine_params`/`tune_params`; and fixed
+  [`explain_stability()`](https://selcukorkmaz.github.io/fastml/reference/explain_stability.md)
+  and
+  [`summary.fastml()`](https://selcukorkmaz.github.io/fastml/reference/summary.fastml.md)
+  under tied or multi-engine best models.
+
+- **Royston–Parmar (`royston_parmar`) risk and survival predictions no
+  longer leak observed test times or fail when `rstpm2` is detached.**
+  Risk predictions previously evaluated `predict(..., type = "lp")`
+  using each test observation’s own survival time, and
+  `predict(..., type = "surv")` failed when `rstpm2` was not attached.
+  Risk scores now evaluate `rstpm2::predict(..., type = "link")` at a
+  single fixed reference time drawn from the training fold inside
+  `withr::with_package("rstpm2", ...)`, survival predictions are clamped
+  to `[0, 1]` and kept monotone non-increasing, and
+  [`predict_survival()`](https://selcukorkmaz.github.io/fastml/reference/predict_survival.md)
+  supports `stpm2`/`pstpm2` fits cleanly while leaving the search path
+  unchanged.
+
+- **[`summary()`](https://rdrr.io/r/base/summary.html) cross-validation
+  table now matches survival display aliases.** Table 1 in
+  [`summary.fastml()`](https://selcukorkmaz.github.io/fastml/reference/summary.fastml.md)
+  previously showed `NA` for CV mean and SD of `xgboost_aft` and
+  `rand_forest_survival` because `resampling_results` was keyed under
+  `"xgboost (AFT) (aft)"` and `"rand_forest (censored) (...)"`. Key
+  lookup now resolves those aliases cleanly.
+
+- **Nested CV probability metrics are computed per hyperparameter
+  configuration.** Fixed nested cross-validation probability metric
+  computation so inner configuration selection scores each candidate
+  configuration individually.
 
 - **Row-wise folds combined with `group_cols` or `block_col` now warn.**
   An explicit `"cv"`, `"repeatedcv"`, `"boot"` or `"validation_split"`
@@ -208,6 +369,123 @@ CRAN release: 2026-08-28
   could not be combined with `group_cols` or `block_col`. Such a column
   is now retained for splitting and resampling, with a message.
   Regression tests are in `tests/testthat/test-grouping-roles.R`.
+
+- **Training failures now report the whole error, including the lines
+  that name the offending columns.** The failure handlers recorded and
+  warned with `e$message`. For errors raised through cli and rlang, as
+  recipes, parsnip and workflows do, that field holds only the header
+  line, and for recipes step errors it can be empty, so the
+  `WARNING: N model(s) failed to train` summary printed a line such as
+  `The following variable has the wrong class:` with nothing after it,
+  or no reason at all for a `step_normalize()` applied to a factor. The
+  handlers now use
+  [`conditionMessage()`](https://rdrr.io/r/base/conditions.html), which
+  includes the bullets, and the summary indents the continuation lines
+  of a multi-line reason under the model they belong to. The same change
+  applies to the `failed_models` attribute, the `royston_parmar`
+  handler, and the outer-fit and outer-evaluation warnings of nested
+  cross-validation. Regression tests are in
+  `tests/testthat/test-failed-models-reason.R`.
+
+------------------------------------------------------------------------
+
+## fastml version 0.7.10
+
+CRAN release: 2026-08-28
+
+### Breaking changes
+
+- **`time_varying_cox` has been withdrawn.** It required start-stop
+  interval input, which the evaluation path does not accept, so the
+  model could be fitted but never scored. It no longer appears in
+  `availableMethods("survival")`, and a request for it by name now stops
+  with an error naming the reason and pointing to `cox_ph` and
+  `stratified_cox`. Advertising a learner that cannot produce a result
+  is worse than not offering it. Code that named it previously received
+  a fitted model with no metrics.
+
+- **Requesting resampling or tuning for `xgboost_aft` is now an error
+  rather than a warning.** parsnip exposes no `censored regression` mode
+  for xgboost, so the family cannot be fitted through a workflow.
+  Previously the request warned and then fitted natively with resampling
+  silently disabled, which returned a `fastml` object carrying no
+  fold-level results for a user who had explicitly asked for them. The
+  request is now refused. This is the same contract every other natively
+  fitted survival family already followed.
+
+- **Values in `tune_params` are now candidate values, not the endpoints
+  of a range.** A vector of length two was previously read as an
+  interval and interpolated across `grid_levels`, while a vector of
+  length three or more was read as an explicit set. Nothing but the
+  length distinguished them, so a single call could contain
+  `mixture = c(0, 0.5, 1)` meaning three values and `min_n = c(20, 50)`
+  meaning an interval, which is not what the code appears to say. Every
+  value supplied through `tune_params` is now searched as written,
+  whatever the number of values, and the parameter’s range is widened
+  where a requested value falls outside a package default. The package’s
+  own default ranges are unchanged and are still interpolated, so
+  results obtained without a `tune_params` argument are unaffected.
+
+- **`bootstrap_ci` now defaults to `FALSE`.** The interval it produces
+  resamples the held-out predictions of a single fitted model, so it
+  describes uncertainty from the evaluation sample conditional on that
+  fit and excludes training, tuning and model-selection variability.
+  Read as ordinary uncertainty about model performance, which is how a
+  reader of a `.lower`/`.upper` column will read it, it overstates
+  precision. Computing it also dominated run time, accounting for about
+  85% of the elapsed time of a Cox fit to the `rotterdam` data, which
+  falls from roughly 19 seconds to roughly 2.9 seconds with it disabled,
+  and [`summary()`](https://rdrr.io/r/base/summary.html) did not display
+  the result unless `show_ci = TRUE` was passed, so the cost was paid on
+  every fit for output that was not shown. Set `bootstrap_ci = TRUE` to
+  restore the previous behaviour. With it off, `.lower` and `.upper` are
+  `NA` and `.n_boot` is zero, so nothing in the performance table reads
+  as an interval that was not computed. When intervals are displayed,
+  [`summary()`](https://rdrr.io/r/base/summary.html) now prints the
+  estimand above the table so the qualification travels with the
+  numbers.
+
+- **Regression results now report `rsq_trad` alongside `rsq`.**
+  [`yardstick::rsq()`](https://yardstick.tidymodels.org/reference/rsq.html)
+  is squared Pearson correlation and is invariant to location and scale,
+  so it cannot see a prediction that is biased or mis-dispersed.
+  `rsq_trad()` is one minus the residual sum of squares over the total
+  sum of squares, which is the quantity most readers assume when they
+  see an R-squared in a results table. The two agree when predictions
+  are unbiased and correctly scaled and diverge when they are not, so
+  the gap between them is a calibration diagnostic. Code that reads the
+  regression metrics table by column position will need updating.
+
+### New features
+
+- **The tuning grid that was actually searched is recorded and
+  printed.** The fitted object gains a `tuning_grid` component listing,
+  per algorithm and engine, each tuned parameter, the values that were
+  searched on the parameter’s natural scale, and whether the parameter
+  came from the user or from the package defaults.
+  [`summary()`](https://rdrr.io/r/base/summary.html) prints it under the
+  new `type = "grid"`, which is included in the default `type = "all"`.
+  Reporting only the selected configuration cannot reveal a grid that
+  differs from the one requested, because a selected value looks
+  identical whether the user named it or the package interpolated it,
+  which is how the scale defect below survived.
+  [`?fastml`](https://selcukorkmaz.github.io/fastml/reference/fastml.md)
+  documents the scale and the range semantics of `tune_params`
+  explicitly rather than leaving them to be inferred.
+
+- **`stratified_cox` strata are now named through a `strata_cols`
+  argument.** Strata were previously identified by a naming convention,
+  any column whose name began with `strata`. A convention that
+  determines model structure but appears nowhere in the function
+  signature is not discoverable, and a user who named a column
+  `stratum_site` got an unstratified fit with no indication.
+  `fastml(..., strata_cols = "site")` is now the documented interface;
+  the `strata` prefix is still recognised, so existing code is
+  unaffected. Naming a column that is not present in the data is an
+  error, and requesting `stratified_cox` with no strata at all is an
+  error rather than a silent skip.
+
+### Bug fixes
 
 - **Tuning values supplied through `tune_params` are no longer
   reinterpreted as logarithms.** `dials` stores quantitative parameters
@@ -411,23 +689,6 @@ CRAN release: 2026-08-28
   now stops with an explanatory error instead of silently dropping a
   guarantee. Fold construction under `blocked_cv` and `rolling_origin`
   remains purely positional and is unaffected.
-
-- **Training failures now report the whole error, including the lines
-  that name the offending columns.** The failure handlers recorded and
-  warned with `e$message`. For errors raised through cli and rlang, as
-  recipes, parsnip and workflows do, that field holds only the header
-  line, and for recipes step errors it can be empty, so the
-  `WARNING: N model(s) failed to train` summary printed a line such as
-  `The following variable has the wrong class:` with nothing after it,
-  or no reason at all for a `step_normalize()` applied to a factor. The
-  handlers now use
-  [`conditionMessage()`](https://rdrr.io/r/base/conditions.html), which
-  includes the bullets, and the summary indents the continuation lines
-  of a multi-line reason under the model they belong to. The same change
-  applies to the `failed_models` attribute, the `royston_parmar`
-  handler, and the outer-fit and outer-evaluation warnings of nested
-  cross-validation. Regression tests are in
-  `tests/testthat/test-failed-models-reason.R`.
 
 - **Continuous integration and a prediction-orientation test suite.**
   The package now runs `R CMD check` on GitHub Actions across macOS,

@@ -45,6 +45,6 @@ of algorithm names:
   `"bayes_glm"`.
 
 - For `"survival"`, it returns algorithms such as `"rand_forest"`,
-  `"cox_ph"`, `"penalized_cox"`, `"stratified_cox"`,
-  `"time_varying_cox"`, `"survreg"`, `"royston_parmar"`,
-  `"parametric_surv"`, `"piecewise_exp"`, and `"xgboost"`.
+  `"cox_ph"`, `"penalized_cox"`, `"stratified_cox"`, `"survreg"`,
+  `"royston_parmar"`, `"parametric_surv"`, `"piecewise_exp"`, and
+  `"xgboost"`.
